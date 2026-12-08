@@ -162,14 +162,15 @@ enum {
     S_MEMFD, S_MAP, S_UNMAP, S_PROTECT, S_MAPS, S_FUTEX, S_STATFD,
     S_RESERVE, S_CONTRACTS, S_VOLUME, S_SYNC, S_RENAME,
     S_EVENTFD, S_TIMERFD, S_POLL, S_FDCTL, S_PORT, S_SEND, S_RECV, S_PORTS,
-    S_PROFCTL, S_PROFILE, S_MMU, S_SCRUB, S_SCRUBINFO, S_BANDWIDTH, S_ABI, S_COUNT
+    S_PROFCTL, S_PROFILE, S_MMU, S_SCRUB, S_SCRUBINFO, S_BANDWIDTH, S_ABI,
+    S_PREAD, S_PWRITE, S_RESIZE, S_PUNCH, S_EXTENT, S_CLONE, S_WATCH, S_COUNT
 };
 enum {
     E_PERM=1, E_NOENT=2, E_SRCH=3, E_IO=5, E_2BIG=7, E_NOEXEC=8,
     E_BADF=9, E_CHILD=10, E_AGAIN=11, E_NOMEM=12, E_FAULT=14, E_BUSY=16,
     E_INVAL=22, E_NFILE=23, E_MFILE=24, E_FBIG=27, E_NOSPC=28,
     E_SPIPE=29, E_ROFS=30, E_PIPE=32, E_NAMELONG=36, E_NOSYS=38,
-    E_EXIST=17, E_NODEV=19, E_XDEV=18, E_TIMEDOUT=110
+    E_EXIST=17, E_NODEV=19, E_XDEV=18, E_NOTSUP=95, E_TIMEDOUT=110
 };
 enum { O_READ=1, O_WRITE=2, O_CREATE=4, O_TRUNC=8, O_APPEND=16, O_CLOEXEC=32, O_NONBLOCK=64, O_EXCL=128 };
 enum { T_UNUSED, T_READY, T_RUNNING, T_WAITING, T_SLEEPING, T_ZOMBIE };
@@ -180,7 +181,7 @@ enum { M_READ=1, M_WRITE=2, M_SHARED=4 };
 enum { MAP_EXEC=8,MAP_IMAGE=16,MAP_HEAP=32,MAP_STACK=64 }; /* inspection flags */
 enum { FX_WAIT, FX_WAKE };
 enum { P_IN=1, P_OUT=2, P_HUP=4, P_ERR=8, P_INVALID=16 };
-enum { K_REG=1,K_TERM,K_DISCARD,K_PIPE,K_MEMORY,K_COUNTER,K_TIMER,K_PORT };
+enum { K_REG=1,K_TERM,K_DISCARD,K_PIPE,K_MEMORY,K_COUNTER,K_TIMER,K_PORT,K_WATCH };
 enum { VOL_ABSENT,VOL_FOREIGN,VOL_DAMAGED,VOL_READONLY,VOL_WRITABLE,VOL_FAILED };
 enum { TX_IDLE,TX_ERASE,TX_BARRIER0,TX_DATA,TX_INDEX,TX_BARRIER1,TX_SEAL,TX_BARRIER2 };
 #define VMA_CAP 32
@@ -189,6 +190,12 @@ enum { TX_IDLE,TX_ERASE,TX_BARRIER0,TX_DATA,TX_INDEX,TX_BARRIER1,TX_SEAL,TX_BARR
 typedef struct { i32 fd; u16 events,revents; } PollItem;
 typedef struct { u64 address,length,offset,flags; i64 fd; } MapRequest;
 typedef struct { u64 bytes,kind,flags; } FileStat;
+enum { EXT_HOLE, EXT_DATA };
+enum { CLONE_REPLACE=1 };
+typedef struct { u64 start,end,kind; } FileExtent;
+enum { FS_CREATE=1,FS_WRITE=2,FS_RESIZE=4,FS_PUNCH=8,FS_CLONE=16,FS_RENAME=32,
+       FS_REMOVE=64,FS_COMMIT=128,FS_ALL=255,FS_OVERFLOW=256 };
+typedef struct { u64 seq,kind,offset,length; char path[PATH_CAP],other[PATH_CAP]; } FsEvent;
 typedef struct { u64 start,end,offset,flags,object,resident; } MapInfo;
 enum { PORT_BIND,PORT_CONNECT };
 #define PORT_NAME 48
@@ -207,7 +214,8 @@ typedef struct {
 } VolumeInfo;
 typedef struct { u64 phase,generation,verified,total,last_good,bad_block,error; } ScrubInfo;
 typedef struct { u32 size,major,minor,syscalls; u64 page_size,online,fd_limit,region_limit,features; } CairnAbi;
-enum { ABI_VM=1,ABI_PORTS=2,ABI_EDF=4,ABI_PROFILE=8,ABI_DISK=16,ABI_FD_REGS=32 };
+enum { ABI_VM=1,ABI_PORTS=2,ABI_EDF=4,ABI_PROFILE=8,ABI_DISK=16,ABI_FD_REGS=32,
+       ABI_FILE_RANGES=64,ABI_WATCH=128 };
 typedef struct {
     i32 pid, parent, group;
     u32 state, weight, last_hart;
@@ -229,6 +237,7 @@ typedef struct {
 _Static_assert(sizeof(usize)==8 && sizeof(void *)==8 && sizeof(u64)==8,"RV64 LP64 ABI required");
 _Static_assert(sizeof(PollItem)==8 && sizeof(MapRequest)==40 && sizeof(Message)==220,"native IPC/VM layout");
 _Static_assert(sizeof(Event)==32 && sizeof(CairnAbi)==56,"native inspection layout");
+_Static_assert(sizeof(FileExtent)==24 && sizeof(FsEvent)==352,"native storage layout");
 #endif
 
 /* Native program interface, in register order. Pointers below are user VAs.
@@ -355,6 +364,21 @@ static inline i64 cairn_open(const char *path,u32 flags) { return cairn_call4(S_
 static inline i64 cairn_close(i32 fd) { return cairn_call4(S_CLOSE,fd,0,0,0); }
 static inline i64 cairn_read(i32 fd,void *p,usize n) { return cairn_call4(S_READ,fd,(u64)p,n,0); }
 static inline i64 cairn_write(i32 fd,const void *p,usize n) { return cairn_call4(S_WRITE,fd,(u64)p,n,0); }
+/* Positioned I/O never changes the shared cursor. pwrite uses its explicit
+ * offset even on O_APPEND. Short transfers, including at a page boundary,
+ * are normal. Extents start at the requested byte and exclude their end. */
+static inline i64 cairn_pread(i32 fd,void *p,usize n,u64 off) { return cairn_call4(S_PREAD,fd,(u64)p,n,off); }
+static inline i64 cairn_pwrite(i32 fd,const void *p,usize n,u64 off) { return cairn_call4(S_PWRITE,fd,(u64)p,n,off); }
+static inline i64 cairn_seek(i32 fd,u64 off) { return cairn_call4(S_SEEK,fd,off,0,0); }
+static inline i64 cairn_stat(i32 fd,FileStat *s) { return cairn_call4(S_STATFD,fd,(u64)s,0,0); }
+static inline i64 cairn_resize(i32 fd,u64 bytes) { return cairn_call4(S_RESIZE,fd,bytes,0,0); }
+static inline i64 cairn_punch(i32 fd,u64 off,u64 bytes) { return cairn_call4(S_PUNCH,fd,off,bytes,0); }
+static inline i64 cairn_extent(i32 fd,u64 off,FileExtent *x) { return cairn_call4(S_EXTENT,fd,off,(u64)x,0); }
+static inline i64 cairn_clone(i32 fd,const char *to,u32 flags) { return cairn_call4(S_CLONE,fd,(u64)to,flags,0); }
+static inline i64 cairn_watch(const char *path,u32 mask,u32 flags) { return cairn_call4(S_WATCH,(u64)path,mask,flags,0); }
+static inline i64 cairn_rename(const char *a,const char *b) { return cairn_call4(S_RENAME,(u64)a,(u64)b,0,0); }
+static inline i64 cairn_unlink(const char *p) { return cairn_call4(S_UNLINK,(u64)p,0,0,0); }
+static inline i64 cairn_volume(VolumeInfo *v) { return cairn_call4(S_VOLUME,(u64)v,0,0,0); }
 static inline i64 cairn_fork(i64 group) { return cairn_call4(S_FORK,(u64)group,0,0,0); }
 static inline i64 cairn_exec(const char *p,char *const argv[]) { return cairn_call4(S_EXEC,(u64)p,(u64)argv,0,0); }
 static inline i64 cairn_wait(i64 pid,i32 *status,u32 flags) { return cairn_call4(S_WAIT,pid,(u64)status,flags,0); }
@@ -555,7 +579,7 @@ static int error(const char *where, i64 e) {
         [E_FBIG]="file too large", [E_NOSPC]="no space", [E_SPIPE]="not seekable",
         [E_ROFS]="read-only filesystem", [E_PIPE]="broken pipe", [E_NAMELONG]="name too long",
         [E_NOSYS]="operation unavailable", [E_EXIST]="already exists", [E_XDEV]="different namespaces",
-        [E_NODEV]="device not mounted", [E_TIMEDOUT]="timed out"
+        [E_NODEV]="device not mounted", [E_NOTSUP]="unsupported file type", [E_TIMEDOUT]="timed out"
     };
     u64 n=0-(u64)e; say(2,where); say(2,": ");
     if (n<COUNT(why) && why[n]) say(2,why[n]); else { say(2,"errno "); number(2,n,10); }
@@ -753,7 +777,60 @@ static int copy_fd(int in,const char *path) {
 }
 static int copy_file(const char *source,const char *dest) {
     i64 fd=U(S_OPEN,source,O_READ,0); if(fd<0) return error(source,fd);
-    int rc=copy_fd((int)fd,dest); U(S_CLOSE,fd,0,0); return rc;
+    i64 e=U(S_CLONE,fd,dest,CLONE_REPLACE);
+    int rc=e==-E_NOTSUP?copy_fd((int)fd,dest):e<0?error(dest,e):0;
+    U(S_CLOSE,fd,0,0); return rc;
+}
+static int range_cmd(int ac,char **av) {
+    const char *cmd=av[0]; int ext=same(cmd,"extents"),put=same(cmd,"writeat"),punch=same(cmd,"punch");
+    u64 off=0,len=0;
+    if(ac!=(ext?2:punch?4:3) || (!ext && !parse_num(av[2],&off)) ||
+       (punch && !parse_num(av[3],&len))) return error(cmd,-E_INVAL);
+    i64 fd=U(S_OPEN,av[1],ext?O_READ:O_WRITE|(put?O_CREATE:0),0);
+    if(fd<0) return error(av[1],fd);
+    i64 e=0;
+    if(ext) {
+        FileExtent x;
+        while((e=U(S_EXTENT,fd,off,&x))>0) {
+            say(1,x.kind==EXT_DATA?"data ":"hole "); field("",x.start); field("..",x.end); say(1,"\n");
+            off=x.end; if(stdout_error) break;
+        }
+    } else if(put) {
+        u8 buf[PAGE];
+        for(;;) {
+            i64 n=U(S_READ,0,buf,sizeof(buf)); if(n<=0) { e=n; break; }
+            for(i64 done=0;done<n;) {
+                e=sc(S_PWRITE,fd,(u64)(buf+done),n-done,off);
+                if(e<=0) { if(!e) e=-E_IO; break; }
+                done+=e; off+=(u64)e;
+            }
+            if(e<0) break;
+        }
+    } else e=punch?U(S_PUNCH,fd,off,len):U(S_RESIZE,fd,off,0);
+    U(S_CLOSE,fd,0,0); return e<0?error(cmd,e):0;
+}
+static int clone_cmd(int ac,char **av) {
+    int replace=ac==4 && same(av[1],"-f");
+    if(ac!=3 && !replace) return error("clone [-f] SOURCE DEST",-E_INVAL);
+    i64 fd=U(S_OPEN,av[1+replace],O_READ,0); if(fd<0) return error(av[1+replace],fd);
+    i64 e=U(S_CLONE,fd,av[2+replace],replace?CLONE_REPLACE:0);
+    U(S_CLOSE,fd,0,0); return e<0?error("clone",e):0;
+}
+static int fswatch_cmd(int ac,char **av) {
+    u64 count=0;
+    if(ac<2 || ac>3 || (ac==3 && !parse_num(av[2],&count))) return error("fswatch PATH [COUNT]",-E_INVAL);
+    i64 fd=U(S_WATCH,av[1],FS_ALL,O_CLOEXEC); if(fd<0) return error(av[1],fd);
+    i64 r=0;
+    for(u64 i=0;!count || i<count;++i) {
+        FsEvent e; r=U(S_READ,fd,&e,sizeof(e)); if(r<0) break;
+        static const char *const kinds[]={"create","write","resize","punch","clone","rename","remove","commit","overflow"};
+        u32 k=0; while(k<COUNT(kinds) && (1UL<<k)!=e.kind) ++k;
+        field("",e.seq); say(1,"\t"); say(1,k<COUNT(kinds)?kinds[k]:"?");
+        field("\t",e.offset); field("\t",e.length); say(1,"\t"); say(1,e.path);
+        if(e.other[0]) { say(1,"\t"); say(1,e.other); } say(1,"\n");
+        if(stdout_error) break;
+    }
+    U(S_CLOSE,fd,0,0); return r<0?error("fswatch",r):0;
 }
 static int sample_cpu(u64 ms,u64 count) {
     if(!ms || ms>3600000) return error("sample", -E_INVAL);
@@ -852,6 +929,8 @@ static int builtin(int ac, char **av) {
     if (same(cmd,"help")) {
         say(1,"Files: ls [prefix], stat FILE, cat, wc, echo, cp FROM TO, mv FROM TO, rm FILE\n"
               "Storage: volume, sync, scrub [status]; /tmp is volatile, /vault is committed by sync\n"
+              "Sparse files: extents FILE, resize FILE BYTES, punch FILE OFFSET BYTES, writeat FILE OFFSET < INPUT\n"
+              "Snapshots: clone [-f] SOURCE DEST; changes: fswatch PATH [COUNT]\n"
               "Hash: sha256 [FILE...], treehash FILE [WORKERS]\n"
               "CPU: ps, cpu, mmu, mem, uptime, maps [PID], trace [SEQ], contracts\n"
               "Scheduling: rt HART BUDGET_US PERIOD_US CMD..., weight PID N, pin PID MASK\n"
@@ -859,7 +938,10 @@ static int builtin(int ac, char **av) {
               "Mail: ports, inbox NAME [COUNT], post NAME WORD..., take NAME DEST, share NAME FILE\n"
               "Session: sleep MS, kill PID, wait, sh FILE, sh -c PIPELINE, exit [STATUS], halt, reboot\n"
               "Shell: | < > >> & ; && ||   Arguments: $0..$9 $# $$ $?   Interrupt: ^C\n");
-    } else if(same(cmd,"cp") || same(cmd,"mv")) {
+    } else if(same(cmd,"fswatch")) return fswatch_cmd(ac,av);
+    else if(same(cmd,"clone")) return clone_cmd(ac,av);
+    else if(same(cmd,"extents") || same(cmd,"punch") || same(cmd,"writeat") || same(cmd,"resize")) return range_cmd(ac,av);
+    else if(same(cmd,"cp") || same(cmd,"mv")) {
         if(ac!=3) return error(cmd,-E_INVAL);
         if(same(cmd,"cp")) return copy_file(av[1],av[2]);
         r=U(S_RENAME,av[1],av[2],0); if(r<0) return error(av[1],r);
@@ -2429,6 +2511,44 @@ static int boot_read_block(u64 block,void *dst) {
 }
 
 enum { N_FREE,N_IMAGE,N_TMP,N_VAULT };
+/* One journal, not a queue per subscriber. A dup, fork or port transfer
+ * shares its open description's cursor. Lagging readers get an explicit
+ * gap; a slow or dead subscriber never holds up a filesystem operation. */
+#define FS_HISTORY 64
+typedef struct { u64 next,mask; char path[PATH_CAP]; } Watch;
+static Watch watches[32];
+static struct { u64 seq; u32 readers; FsEvent ring[FS_HISTORY]; } changes;
+static void fs_change(u64 kind,const char *path,const char *other,u64 off,u64 len) {
+    if(!changes.readers) return;
+    if(++changes.seq==~0UL) panic("file journal sequence exhausted");
+    FsEvent *e=&changes.ring[(changes.seq-1)%FS_HISTORY];
+    memset(e,0,sizeof(*e)); e->seq=changes.seq; e->kind=kind; e->offset=off; e->length=len;
+    strput(e->path,sizeof(e->path),path);
+    if(other) strput(e->other,sizeof(e->other),other);
+    wake_channel(&changes);
+}
+static int watch_matches(const char *root,const char *path) {
+    if(!*path) return 0;
+    if(root[0]=='/' && !root[1]) return 1;
+    while(*root && *root==*path) { ++root; ++path; }
+    return !*root && (!*path || *path=='/');
+}
+static int watch_next(Watch *w,FsEvent *out) {
+    u64 oldest=changes.seq>=FS_HISTORY?changes.seq-FS_HISTORY+1:1;
+    if(w->next<oldest) {
+        if(out) *out=(FsEvent){.seq=oldest-1,.kind=FS_OVERFLOW,.offset=w->next,.length=oldest-w->next};
+        return 1;
+    }
+    while(w->next<=changes.seq) {
+        FsEvent *e=&changes.ring[(w->next-1)%FS_HISTORY];
+        if((e->kind&w->mask) && (watch_matches(w->path,e->path) || watch_matches(w->path,e->other))) {
+            if(out) *out=*e;
+            return 1;
+        }
+        ++w->next;
+    }
+    return 0;
+}
 typedef struct {
     const u8 *image;
     u64 len,indirect,content;
@@ -2474,16 +2594,60 @@ static Inode *node_new(const char *path,int kind) {
     }
     return NIL;
 }
+/* Prepare both shared edge pages before modifying either. Full pages only
+ * lose a reference. ENOMEM therefore cannot leave a half-punched range or
+ * expose old tail bytes on regrowth. The caller has clipped hi to EOF. */
+static int clear_range(Inode *n,u64 lo,u64 hi) {
+    if(lo>=hi || !n->indirect) return 0;
+    u64 *tab=(u64 *)n->indirect,edge[2]={lo/PAGE,(hi-1)/PAGE},fresh[2]={0};
+    for(u32 k=0;k<2;++k) {
+        u64 i=edge[k],base=i*PAGE;
+        if((k && i==edge[0]) || !tab[i] || *page_refs(tab[i])==1 ||
+           (lo<=base && hi>=smaller(n->len,base+PAGE))) continue;
+        fresh[k]=page_alloc_raw();
+        if(!fresh[k]) { if(fresh[0]) page_put(fresh[0]); return -E_NOMEM; }
+        memcpy((void *)fresh[k],(void *)tab[i],PAGE);
+    }
+    for(u32 k=0;k<2;++k) if(fresh[k]) { page_put(tab[edge[k]]); tab[edge[k]]=fresh[k]; }
+    int changed=0;
+    for(u64 i=edge[0];i<=edge[1];++i) if(tab[i]) {
+        u64 base=i*PAGE,a=larger(lo,base),b=smaller(hi,base+PAGE);
+        if(a==base && b>=smaller(n->len,base+PAGE)) {
+            page_put(tab[i]); tab[i]=0; --n->npages;
+            if(n->kind==N_VAULT && n->linked) --vault.live_pages;
+        } else memset((void *)(tab[i]+a-base),0,b-a);
+        changed=1;
+    }
+    if(!n->npages) { page_put(n->indirect); n->indirect=0; }
+    return changed;
+}
 static void truncate_node(Inode *n) {
     if(!mutable_node(n)) panic("truncate of immutable node");
     if(n->len) new_content(n);
-    if(n->kind==N_VAULT && n->linked) vault.live_pages-=n->npages;
-    if(n->indirect) {
-        u64 *tab=(u64 *)n->indirect;
-        for(u32 i=0;i<UP(n->len)/PAGE;++i) if(tab[i]) page_put(tab[i]);
-        page_put(n->indirect); n->indirect=0;
+    (void)clear_range(n,0,n->len); n->len=0;
+}
+static i64 resize_node(Inode *n,u64 end) {
+    if(end>OBJECT_BYTES) return -E_FBIG;
+    if(end==n->len) return 0;
+    u64 old=n->len;
+    int e=clear_range(n,end,old); if(e<0) return e;
+    n->len=end; new_content(n);
+    if(n->linked) {
+        if(n->kind==N_VAULT) vault_changed();
+        fs_change(FS_RESIZE,n->path,NIL,old,end);
     }
-    n->len=0; n->npages=0;
+    return 0;
+}
+static i64 punch_node(Inode *n,u64 off,u64 len) {
+    if(!len || off>=n->len) return 0;
+    len=smaller(len,n->len-off);
+    int e=clear_range(n,off,off+len); if(e<=0) return e;
+    new_content(n);
+    if(n->linked) {
+        if(n->kind==N_VAULT) vault_changed();
+        fs_change(FS_PUNCH,n->path,NIL,off,len);
+    }
+    return 0;
 }
 static void collect_node(Inode *n) {
     if(mutable_node(n) && !n->linked && !n->opens) { truncate_node(n); memset(n,0,sizeof(*n)); }
@@ -2533,7 +2697,9 @@ static i64 node_write(Inode *n,u64 off,const void *src,usize len) {
         return err;
     }
     if(n->kind==N_VAULT && n->linked) vault_changed();
-    n->len=larger(n->len,off+done); new_content(n); return (i64)done;
+    n->len=larger(n->len,off+done); new_content(n);
+    if(n->linked) fs_change(FS_WRITE,n->path,NIL,off,done);
+    return (i64)done;
 }
 static int octal(const u8 *s,usize n,u64 *out) {
     usize i=0; u64 v=0; int any=0;
@@ -2738,6 +2904,7 @@ static void tx_finish(int err) {
         vault.active=vault.target; vault.committed=vault.publishing; vault.stable=vault.capture;
         if(vault.committed.gen==~0UL) vault.state=VOL_READONLY;
         record(EV_COMMIT,0,vault.committed.gen);
+        fs_change(FS_COMMIT,"/vault",NIL,vault.committed.gen,vault.stable);
     }
     service_sync_waiters(err);
 }
@@ -2874,7 +3041,7 @@ static void scrub_pump(void) {
     if(submitted) block_kick();
 }
 
-enum { F_NONE,F_NODE,F_TTY,F_NULL,F_PREAD,F_PWRITE,F_MEM,F_EVENT,F_TIMER,F_PORT_R,F_PORT_W };
+enum { F_NONE,F_NODE,F_TTY,F_NULL,F_PREAD,F_PWRITE,F_MEM,F_EVENT,F_TIMER,F_PORT_R,F_PORT_W,F_WATCH };
 typedef struct { Message msg; File *rights[PORT_RIGHTS]; } Envelope;
 typedef struct {
     char name[PORT_NAME];
@@ -2890,7 +3057,7 @@ typedef struct {
 struct File {
     u32 refs,kind,flags;
     u64 offset,counter,due,interval;
-    union { Inode *node; Pipe *pipe; VmObject *mem; Port *port; };
+    union { Inode *node; Pipe *pipe; VmObject *mem; Port *port; Watch *watch; };
 };
 static File files[256];
 static Pipe pipes[48];
@@ -2905,6 +3072,7 @@ static void file_put(File *f) {
     if(--f->refs) return;
     if(f->kind==F_NODE) { --f->node->opens; collect_node(f->node); }
     if(f->kind==F_MEM) object_put(f->mem);
+    if(f->kind==F_WATCH) { f->watch->mask=0; --changes.readers; }
     if(f->kind==F_PORT_R || f->kind==F_PORT_W) {
         Port *q=f->port;
         if(f->kind==F_PORT_W) --q->writers;
@@ -2959,14 +3127,86 @@ static i64 fd_open(Task *p,const char *path,u64 flags) {
         else if(!n && in_vault && !vault_fits(vault.live_files+1,vault.live_pages)) err=-E_NOSPC;
         else if(!n) {
             n=node_new(path,in_vault?N_VAULT:N_TMP);
-            if(!n) err=-E_NOSPC; else if(in_vault) { ++vault.live_files; vault_changed(); }
+            if(!n) err=-E_NOSPC;
+            else {
+                if(in_vault) { ++vault.live_files; vault_changed(); }
+                fs_change(FS_CREATE,path,NIL,0,0);
+            }
         } else if(n->kind==N_IMAGE && (flags&O_WRITE)) err=-E_ROFS;
         if(err) { file_put(f); return err; }
-        if(flags&O_TRUNC) { if(in_vault && n->len) vault_changed(); truncate_node(n); }
+        if(flags&O_TRUNC) (void)resize_node(n,0);
         f->kind=F_NODE; f->node=n; ++n->opens;
     }
     if(flags&O_CLOEXEC) p->cloexec|=1U<<fd;
     f->flags=(u32)flags&~O_CLOEXEC; p->fds[fd]=f; return fd;
+}
+static i64 watch_open(Task *p,u64 name,u64 mask,u64 flags) {
+    if(!mask || (mask&~(u64)FS_ALL) || (flags&~(u64)(O_CLOEXEC|O_NONBLOCK))) return -E_INVAL;
+    char raw[PATH_CAP],path[PATH_CAP]; int e=copystr(p,name,raw,sizeof(raw));
+    if(e<0) return e;
+    if(same(raw,"/")) strput(path,sizeof(path),"/");
+    else if((e=canonical(raw,path))<0) return e;
+    int fd=fd_free(p,0); if(fd<0) return -E_MFILE;
+    for(u32 i=0;i<COUNT(watches);++i) if(!watches[i].mask) {
+        File *f=file_new(); if(!f) return -E_NFILE;
+        Watch *w=&watches[i]; w->mask=mask; w->next=changes.seq+1; strput(w->path,sizeof(w->path),path);
+        f->kind=F_WATCH; f->watch=w; f->flags=O_READ|(flags&O_NONBLOCK);
+        if(flags&O_CLOEXEC) p->cloexec|=1U<<fd;
+        p->fds[fd]=f; ++changes.readers; return fd;
+    }
+    return -E_NOSPC;
+}
+static i64 file_range(Task *p,u64 op,u64 fd,u64 a,u64 b) {
+    File *f=fd<FD_COUNT?p->fds[fd]:NIL;
+    if(!f || !(f->flags&(op==S_EXTENT?O_READ:O_WRITE))) return -E_BADF;
+    if(f->kind!=F_NODE) return -E_NOTSUP;
+    Inode *n=f->node;
+    if(op==S_EXTENT) {
+        if(a>=n->len) return 0;
+        u64 end=n->len,kind=EXT_DATA;
+        if(mutable_node(n)) {
+            u64 *tab=(u64 *)n->indirect,idx=a/PAGE;
+            kind=tab && tab[idx]?EXT_DATA:EXT_HOLE;
+            if(tab) for(++idx;idx*PAGE<end;++idx)
+                if(!!tab[idx]!=(kind==EXT_DATA)) { end=idx*PAGE; break; }
+        }
+        FileExtent x={a,end,kind}; int e=copyout(p,b,&x,sizeof(x)); return e<0?e:1;
+    }
+    if(!mutable_node(n) || (n->kind==N_VAULT && !vault_writable())) return -E_ROFS;
+    return op==S_RESIZE?resize_node(n,a):punch_node(n,a,b);
+}
+static i64 file_clone(Task *p,u64 src,const char *path,u64 flags) {
+    if(flags&~(u64)CLONE_REPLACE) return -E_INVAL;
+    File *f=src<FD_COUNT?p->fds[src]:NIL; if(!f || !(f->flags&O_READ)) return -E_BADF;
+    if(f->kind!=F_NODE || !mutable_node(f->node)) return -E_NOTSUP;
+    Inode *from=f->node,*old=node_find(path); int vol=prefix(path,"/vault/");
+    if(!vol && !prefix(path,"/tmp/")) return -E_ROFS;
+    if(vol && !vault_writable())
+        return vault.state==VOL_ABSENT || vault.state==VOL_FOREIGN?-E_NODEV:-E_ROFS;
+    if(old && !(flags&CLONE_REPLACE)) return -E_EXIST;
+    if(old==from) return 0;
+    if(vol && !vault_fits(vault.live_files+!old,vault.live_pages-(old?old->npages:0)+from->npages))
+        return -E_NOSPC;
+    if(!old || old->opens) {
+        u32 i=0; while(i<COUNT(nodes) && nodes[i].kind) ++i;
+        if(i==COUNT(nodes)) return -E_NOSPC;
+    }
+    u64 table=0;
+    if(from->npages) {
+        table=page_alloc_raw(); if(!table) return -E_NOMEM;
+        memcpy((void *)table,(void *)from->indirect,PAGE);
+        for(u32 i=0;i<UP(from->len)/PAGE;++i) {
+            u64 pa=((u64 *)table)[i]; if(pa) page_get(pa);
+        }
+    }
+    /* No fallible operations below: readers of the old name or an open
+     * handle see one complete version, including on replacement. */
+    if(old) unlink_node(old);
+    Inode *n=node_new(path,vol?N_VAULT:N_TMP); if(!n) panic("lost clone inode");
+    n->indirect=table; n->len=from->len; n->npages=from->npages;
+    if(vol) { ++vault.live_files; vault.live_pages+=n->npages; vault_changed(); }
+    fs_change(FS_CLONE,path,from->linked?from->path:NIL,0,n->len);
+    return 0;
 }
 static i64 special_fd(Task *p,u32 kind,u64 a,u64 b,u64 flags) {
     if(flags&~(u64)(O_CLOEXEC|O_NONBLOCK)) return -E_INVAL;
@@ -3066,7 +3306,7 @@ static i64 map_call(Task *p,u64 spec) {
 }
 static i64 fd_stat(Task *p,u64 fd,u64 dst) {
     File *f=fd<FD_COUNT?p->fds[fd]:NIL; if(!f) return -E_BADF;
-    static const u8 kind[]={0,K_REG,K_TERM,K_DISCARD,K_PIPE,K_PIPE,K_MEMORY,K_COUNTER,K_TIMER,K_PORT,K_PORT};
+    static const u8 kind[]={0,K_REG,K_TERM,K_DISCARD,K_PIPE,K_PIPE,K_MEMORY,K_COUNTER,K_TIMER,K_PORT,K_PORT,K_WATCH};
     FileStat s={f->kind==F_NODE?f->node->len:f->kind==F_MEM?f->mem->len:0,kind[f->kind],f->flags};
     return copyout(p,dst,&s,sizeof(s));
 }
@@ -3232,11 +3472,11 @@ static void timer_settle(File *f,u64 now) {
     f->counter+=smaller(n,(~0UL-1)-f->counter);
     if(f->interval) f->due+=n*f->interval; else f->due=0;
 }
-static i64 mem_io(Task *p,File *f,u64 va,u64 len,int write) {
+static i64 mem_io(Task *p,File *f,u64 va,u64 len,int write,u64 *pos) {
     VmObject *o=f->mem;
-    if(f->offset>=o->len) return write?-E_FBIG:0;
-    u64 base=DOWN(f->offset),delta=f->offset-base,user;
-    u64 n=smaller(smaller(len,o->len-f->offset),PAGE-larger(delta,va&(PAGE-1)));
+    if(*pos>=o->len) return write?-E_FBIG:0;
+    u64 base=DOWN(*pos),delta=*pos-base,user;
+    u64 n=smaller(smaller(len,o->len-*pos),PAGE-larger(delta,va&(PAGE-1)));
     int e=resolve(p,va,write?V_R:V_W,&user);
     if(e<0) return e;
     /* The user buffer can be another mapping of this very memfd. */
@@ -3248,18 +3488,22 @@ static i64 mem_io(Task *p,File *f,u64 va,u64 len,int write) {
         if(pa) memmove((void *)user,(const void *)(pa+delta),n);
         else memset((void *)user,0,n);
     }
-    f->offset+=n; return (i64)n;
+    *pos+=n; return (i64)n;
 }
-static i64 node_io(Task *p,File *f,u64 va,u64 len,int write) {
+static i64 regular_io(Task *p,File *f,u64 va,u64 len,int write,u64 *position) {
+    if(f->kind!=F_MEM && f->kind!=F_NODE) return -E_SPIPE;
+    if(!len) return 0;
+    u64 *pos=position?position:&f->offset;
+    if(f->kind==F_MEM) return mem_io(p,f,va,len,write,pos);
     Inode *node=f->node;
-    u64 off=write && (f->flags&O_APPEND)?node->len:f->offset,done=0;
+    u64 off=!position && write && (f->flags&O_APPEND)?node->len:*pos,done=0;
     len=smaller(len,PAGE);
     while(done<len && (write || off<node->len)) {
         u64 user,n=smaller(len-done,PAGE-(va&(PAGE-1)));
         int e=resolve(p,va,write?V_R:V_W,&user); if(e<0) return done?(i64)done:e;
         i64 k=write?node_write(node,off,(const void *)user,n):(i64)node_read(node,off,(void *)user,n);
         if(k<=0) return done?(i64)done:k;
-        done+=(u64)k; va+=(u64)k; off+=(u64)k; f->offset=off;
+        done+=(u64)k; va+=(u64)k; off+=(u64)k; *pos=off;
         if((u64)k<n) break;
     }
     return (i64)done;
@@ -3289,8 +3533,13 @@ static i64 fd_read(Task *p,u64 fd,u64 dst,u64 len) {
     File *f=fd<FD_COUNT?p->fds[fd]:NIL;
     if(!f || !(f->flags&O_READ)) return -E_BADF;
     if(!len || f->kind==F_NULL) return 0;
-    if(f->kind==F_MEM) return mem_io(p,f,dst,len,0);
-    if(f->kind==F_NODE) return node_io(p,f,dst,len,0);
+    if(f->kind==F_MEM || f->kind==F_NODE) return regular_io(p,f,dst,len,0,NIL);
+    if(f->kind==F_WATCH) {
+        FsEvent e; if(len<sizeof(e)) return -E_INVAL;
+        if(!watch_next(f->watch,&e)) return f->flags&O_NONBLOCK?-E_AGAIN:block_again(p,&changes);
+        int err=copyout(p,dst,&e,sizeof(e)); if(err<0) return err;
+        f->watch->next=e.seq+1; return sizeof(e);
+    }
     if(f->kind==F_PREAD) return pipe_io(p,f,dst,len,0);
     if(f->kind==F_EVENT || f->kind==F_TIMER) {
         if(len<8) return -E_INVAL;
@@ -3314,8 +3563,7 @@ static i64 fd_write(Task *p,u64 fd,u64 src,u64 len) {
     if(!f || !(f->flags&O_WRITE)) return -E_BADF;
     if(!len) return 0;
     if(f->kind==F_NULL) return (i64)smaller(len,0x7fffffffffffffffUL);
-    if(f->kind==F_MEM) return mem_io(p,f,src,len,1);
-    if(f->kind==F_NODE) return node_io(p,f,src,len,1);
+    if(f->kind==F_MEM || f->kind==F_NODE) return regular_io(p,f,src,len,1,NIL);
     if(f->kind==F_PWRITE) return pipe_io(p,f,src,len,1);
     if(f->kind==F_EVENT) {
         u64 add; if(len!=8) return -E_INVAL;
@@ -3337,6 +3585,7 @@ static u16 fd_events(Task *p,PollItem *it,u64 now,u64 *next) {
     File *f=it->fd<FD_COUNT?p->fds[it->fd]:NIL; if(!f) return P_INVALID;
     u16 possible=0,extra=0;
     switch(f->kind) {
+    case F_WATCH: possible=watch_next(f->watch,NIL)?P_IN:0; break;
     case F_TTY: possible=P_OUT|((tty.used && p->group==tty.foreground)?P_IN:0); break;
     case F_PREAD:
         if(f->pipe->used || !f->pipe->writers) possible=P_IN;
@@ -3742,6 +3991,7 @@ static i64 rename_call(Task *p,u64 src,u64 dst) {
     if(n==other) return 0;
     if(other) { if(other->kind!=n->kind) return -E_ROFS; unlink_node(other); }
     strput(n->path,sizeof(n->path),b); if(n->kind==N_VAULT) vault_changed();
+    fs_change(FS_RENAME,a,b,0,n->len);
     return 0;
 }
 static i64 system_call(Task *p) {
@@ -3749,12 +3999,21 @@ static i64 system_call(Task *p) {
     char path[PATH_CAP]; int e;
     switch(op) {
     case S_ABI: {
-        CairnAbi v={sizeof(v),2,0,S_COUNT,PAGE,online,FD_COUNT,VMA_CAP,
-            ABI_VM|ABI_PORTS|ABI_EDF|ABI_PROFILE|(disk.slots && !disk.dead?ABI_DISK:0)|(fp_ok?ABI_FD_REGS:0)};
+        CairnAbi v={sizeof(v),2,1,S_COUNT,PAGE,online,FD_COUNT,VMA_CAP,
+            ABI_VM|ABI_PORTS|ABI_EDF|ABI_PROFILE|ABI_FILE_RANGES|ABI_WATCH|
+            (disk.slots && !disk.dead?ABI_DISK:0)|(fp_ok?ABI_FD_REGS:0)};
         e=copyout(p,a,&v,smaller(b,sizeof(v))); return e<0?(i64)e:(i64)sizeof(v);
     }
     case S_READ: return fd_read(p,a,b,c);
     case S_WRITE: return fd_write(p,a,b,c);
+    case S_PREAD: case S_PWRITE: {
+        File *f=a<FD_COUNT?p->fds[a]:NIL; int write=op==S_PWRITE; u64 pos=p->f.x[13];
+        if(!f || !(f->flags&(write?O_WRITE:O_READ))) return -E_BADF;
+        return regular_io(p,f,b,c,write,&pos);
+    }
+    case S_EXTENT: case S_RESIZE: case S_PUNCH: return file_range(p,op,a,b,c);
+    case S_CLONE: e=fetch_path(p,b,path); return e<0?e:file_clone(p,a,path,c);
+    case S_WATCH: return watch_open(p,a,b,c);
     case S_OPEN:
         e=fetch_path(p,a,path); return e<0?e:fd_open(p,path,b);
     case S_CLOSE: return fd_close(p,a);
@@ -3786,6 +4045,7 @@ static i64 system_call(Task *p) {
             else if(f->kind==F_PREAD || f->kind==F_PWRITE) wake_channel(f->pipe);
             else if(f->kind==F_PORT_R || f->kind==F_PORT_W) wake_channel(f->port);
             else if(f->kind==F_EVENT || f->kind==F_TIMER) wake_channel(f);
+            else if(f->kind==F_WATCH) wake_channel(&changes);
         }
         f->flags=(f->flags&~O_NONBLOCK)|(b?O_NONBLOCK:0); return 0;
     }
@@ -3812,7 +4072,7 @@ static i64 system_call(Task *p) {
         e=fetch_path(p,a,path); if(e<0) return e;
         Inode *n=node_find(path); if(!n) return -E_NOENT;
         if(!mutable_node(n) || (n->kind==N_VAULT && !vault_writable())) return -E_ROFS;
-        unlink_node(n); return 0;
+        unlink_node(n); fs_change(FS_REMOVE,path,NIL,0,0); return 0;
     }
     case S_FORK: return fork_task(p,(i64)a);
     case S_EXEC: return exec_call(p,a,b);

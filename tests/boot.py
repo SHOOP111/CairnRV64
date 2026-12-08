@@ -91,13 +91,14 @@ def expect_line(output, line):
 
 
 def check_smp():
-    with Guest("smp", 4) as guest:
+    with Guest("smp", 4, initrd=BUILD / "checks.tar") as guest:
         mem = guest.command("mem")
         if not re.search(r"online mask 0xf\b", mem):
             raise AssertionError(mem)
         digest = hashlib.sha256((BUILD / "init.elf").read_bytes()).hexdigest()
         expect_line(guest.command("cat /bin/sh | sha256"), f"{digest}  -")
         expect_line(guest.command("volume"), "/vault: absent")
+        expect_line(guest.command("/storage-check"), "storage and notification contracts passed")
 
 
 def check_disk(root):

@@ -77,6 +77,48 @@ static int notifications(void) {
     cairn_close(w); cairn_close(fd); return 0;
 }
 
+static int atomic_moves(void) {
+    static const char *const path[]={"/tmp/a","/tmp/b","/tmp/c"};
+    int fd[3]; u8 value;
+    for(int i=0;i<3;++i) {
+        fd[i]=cairn_open(path[i],O_READ|O_WRITE|O_CREATE);
+        value='A'+i; CHECK(fd[i]>=0 && cairn_write(fd[i],&value,1)==1);
+    }
+    int w=cairn_watch("/tmp",FS_RENAME,O_NONBLOCK); CHECK(w>=0);
+    MovePair conflict[]={{path[0],"/tmp/new"},{path[1],path[2]}};
+    CHECK(cairn_moveset(conflict,2,0)==-E_EXIST);
+    FsEvent e;
+    CHECK(cairn_open("/tmp/new",O_READ)==-E_NOENT && cairn_read(w,&e,sizeof(e))==-E_AGAIN);
+    MovePair rotate[]={{path[0],path[1]},{path[1],path[2]},{path[2],path[0]}};
+    CHECK(cairn_moveset(rotate,3,0)==0);
+    for(int i=0;i<3;++i) {
+        int named=cairn_open(path[i],O_READ); CHECK(named>=0);
+        CHECK(cairn_read(named,&value,1)==1 && value=='A'+(i+2)%3);
+        CHECK(cairn_pread(fd[i],&value,1,0)==1 && value=='A'+i);
+        cairn_close(named); cairn_close(fd[i]);
+    }
+    cairn_close(w); return 0;
+}
+
+/* The 8 MiB CI volume cannot fit two fully allocated 2 MiB files in a
+ * bank once the manifest is included. Failed replacement is all-or-none. */
+static int quota(void) {
+    int fd=cairn_open("/tmp/dense",O_READ|O_WRITE|O_CREATE);
+    CHECK(fd>=0);
+    for(u64 off=0;off<OBJECT_BYTES;off+=PAGE) CHECK(cairn_pwrite(fd,page,PAGE,off)==PAGE);
+    CHECK(cairn_clone(fd,"/vault/full",0)==0);
+    int old=cairn_open("/vault/keep",O_WRITE|O_CREATE); CHECK(old>=0);
+    CHECK(cairn_write(old,"K",1)==1); cairn_close(old);
+    VolumeInfo a,b; CHECK(cairn_volume(&a)==0);
+    CHECK(cairn_clone(fd,"/vault/keep",CLONE_REPLACE)==-E_NOSPC);
+    CHECK(cairn_volume(&b)==0 && a.changes==b.changes && a.pages==b.pages && a.files==b.files);
+    old=cairn_open("/vault/keep",O_READ); u8 v;
+    CHECK(old>=0 && cairn_read(old,&v,1)==1 && v=='K');
+    cairn_close(old); cairn_close(fd);
+    CHECK(!cairn_unlink("/vault/keep") && !cairn_unlink("/vault/full") && !cairn_unlink("/tmp/dense"));
+    return 0;
+}
+
 static int commit_notice(void) {
     VolumeInfo before,after;
     CHECK(!cairn_volume(&before) && before.changes>before.durable);
@@ -89,11 +131,16 @@ static int commit_notice(void) {
 }
 
 int cairn_main(int argc,char **argv) {
-    if(argc==2 && !memcmp(argv[1],"commit",sizeof("commit"))) return commit_notice();
+    if(argc==2) {
+        usize n=0; while(argv[1][n]) ++n;
+        if(n==6 && !memcmp(argv[1],"commit",6)) return commit_notice();
+        if(n==5 && !memcmp(argv[1],"quota",5)) return quota();
+        return 2;
+    }
     CairnAbi abi;
     CHECK(cairn_abi(&abi)==sizeof(abi) && abi.major==2 && abi.minor>=1);
     CHECK((abi.features&(ABI_FILE_RANGES|ABI_WATCH))==(ABI_FILE_RANGES|ABI_WATCH));
-    if(sparse_files() || notifications()) return 1;
+    if(sparse_files() || notifications() || atomic_moves()) return 1;
     static const char ok[]="storage and notification contracts passed\n";
     cairn_write(1,ok,sizeof(ok)-1); return 0;
 }

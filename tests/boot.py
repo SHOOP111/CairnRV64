@@ -115,11 +115,13 @@ def check_disk(root):
     subprocess.run([BUILD / "mkvol", disk, "8"], check=True)
     with Guest("write", 1, disk, BUILD / "checks.tar") as guest:
         expect_line(guest.command("volume"), "/vault: read/write")
+        guest.command("/storage-check quota")
         guest.command("echo before > /vault/file && echo old > /vault/gone")
         guest.command("echo alpha | writeat /tmp/draft 8192")
         guest.command("resize /tmp/draft 16384 && clone /tmp/draft /vault/sparse")
+        guest.command("cp /bin/sh /vault/shell")
         guest.command("/storage-check commit && scrub")
-        guest.command("echo after > /vault/file && rm /vault/gone")
+        guest.command("echo after > /vault/next && swap /vault/file /vault/next && rm /vault/next && rm /vault/gone")
         guest.command("cp /vault/sparse /vault/copy && echo bravo | writeat /vault/copy 8192")
         guest.command("/storage-check commit && scrub")
         guest.command("echo uncommitted > /vault/file")
@@ -132,6 +134,7 @@ def check_disk(root):
     with Guest("remount", 1, disk, readonly=True) as guest:
         expect_line(guest.command("volume"), "/vault: read-only")
         expect_line(guest.command("cat /vault/file"), "after")
+        expect_line(guest.command("/vault/shell -c 'echo vault-exec'"), "vault-exec")
         for name, content in [("sparse", sparse), ("copy", modified)]:
             path = "/vault/" + name
             expect_line(guest.command("sha256 " + path), f"{hashlib.sha256(content).hexdigest()}  {path}")
@@ -162,7 +165,14 @@ def check_disk(root):
         gen, start, files, pages = max(seals)
         if gen != 3 or not pages:
             raise AssertionError(seals)
-        payload = start + 1 + (176 * files + 8 * pages + 4095) // 4096
+        # Hit an interior request of a multi-page virtio read window.
+        f.seek((start + 1) * 4096)
+        records = [f.read(176) for _ in range(files)]
+        shell = next(r for r in records if r.startswith(b"/vault/shell\0"))
+        first_page, count = struct.unpack_from("<II", shell, 168)
+        if count < 8:
+            raise AssertionError("fixture does not exercise a full read window")
+        payload = start + 1 + (176 * files + 8 * pages + 4095) // 4096 + first_page + 4
         f.seek(payload * 4096)
         first = f.read(1)[0]
         f.seek(payload * 4096)
@@ -179,6 +189,11 @@ def check_disk(root):
             raise AssertionError(volume)
         expect_line(guest.command("cat /vault/file"), "before")
         guest.command("stat /vault/copy", status=1)
+        guest.command("echo repaired > /vault/file && sync && scrub")
+    repaired = root / "repaired"
+    tool("extract", damaged, "/vault/file", repaired)
+    if repaired.read_bytes() != b"repaired\n":
+        raise AssertionError("could not commit after discarding a damaged bank")
 
 
 if __name__ == "__main__":

@@ -170,7 +170,7 @@ enum {
     S_RESERVE, S_CONTRACTS, S_VOLUME, S_SYNC, S_RENAME,
     S_EVENTFD, S_TIMERFD, S_POLL, S_FDCTL, S_PORT, S_SEND, S_RECV, S_PORTS,
     S_PROFCTL, S_PROFILE, S_MMU, S_SCRUB, S_SCRUBINFO, S_BANDWIDTH, S_ABI,
-    S_PREAD, S_PWRITE, S_RESIZE, S_PUNCH, S_EXTENT, S_CLONE, S_WATCH, S_COUNT
+    S_PREAD, S_PWRITE, S_RESIZE, S_PUNCH, S_EXTENT, S_CLONE, S_WATCH, S_MOVESET, S_COUNT
 };
 enum {
     E_PERM=1, E_NOENT=2, E_SRCH=3, E_IO=5, E_2BIG=7, E_NOEXEC=8,
@@ -199,6 +199,9 @@ typedef struct { u64 address,length,offset,flags; i64 fd; } MapRequest;
 typedef struct { u64 bytes,kind,flags; } FileStat;
 enum { EXT_HOLE, EXT_DATA };
 enum { CLONE_REPLACE=1 };
+#define MOVE_CAP 8
+enum { MOVE_REPLACE=1 };
+typedef struct { const char *from,*to; } MovePair;
 typedef struct { u64 start,end,kind; } FileExtent;
 enum { FS_CREATE=1,FS_WRITE=2,FS_RESIZE=4,FS_PUNCH=8,FS_CLONE=16,FS_RENAME=32,
        FS_REMOVE=64,FS_COMMIT=128,FS_ALL=255,FS_OVERFLOW=256 };
@@ -222,7 +225,7 @@ typedef struct {
 typedef struct { u64 phase,generation,verified,total,last_good,bad_block,error; } ScrubInfo;
 typedef struct { u32 size,major,minor,syscalls; u64 page_size,online,fd_limit,region_limit,features; } CairnAbi;
 enum { ABI_VM=1,ABI_PORTS=2,ABI_EDF=4,ABI_PROFILE=8,ABI_DISK=16,ABI_FD_REGS=32,
-       ABI_FILE_RANGES=64,ABI_WATCH=128 };
+       ABI_FILE_RANGES=64,ABI_WATCH=128,ABI_MOVESET=256 };
 typedef struct {
     i32 pid, parent, group;
     u32 state, weight, last_hart;
@@ -244,7 +247,7 @@ typedef struct {
 _Static_assert(sizeof(usize)==8 && sizeof(void *)==8 && sizeof(u64)==8,"RV64 LP64 ABI required");
 _Static_assert(sizeof(PollItem)==8 && sizeof(MapRequest)==40 && sizeof(Message)==220,"native IPC/VM layout");
 _Static_assert(sizeof(Event)==32 && sizeof(CairnAbi)==56,"native inspection layout");
-_Static_assert(sizeof(FileExtent)==24 && sizeof(FsEvent)==352,"native storage layout");
+_Static_assert(sizeof(FileExtent)==24 && sizeof(FsEvent)==352 && sizeof(MovePair)==16,"native storage layout");
 #endif
 
 /* Native program interface, in register order. Pointers below are user VAs.
@@ -384,6 +387,7 @@ static inline i64 cairn_extent(i32 fd,u64 off,FileExtent *x) { return cairn_call
 static inline i64 cairn_clone(i32 fd,const char *to,u32 flags) { return cairn_call4(S_CLONE,fd,(u64)to,flags,0); }
 static inline i64 cairn_watch(const char *path,u32 mask,u32 flags) { return cairn_call4(S_WATCH,(u64)path,mask,flags,0); }
 static inline i64 cairn_rename(const char *a,const char *b) { return cairn_call4(S_RENAME,(u64)a,(u64)b,0,0); }
+static inline i64 cairn_moveset(const MovePair *moves,usize n,u32 flags) { return cairn_call4(S_MOVESET,(u64)moves,n,flags,0); }
 static inline i64 cairn_unlink(const char *p) { return cairn_call4(S_UNLINK,(u64)p,0,0,0); }
 static inline i64 cairn_volume(VolumeInfo *v) { return cairn_call4(S_VOLUME,(u64)v,0,0,0); }
 static inline i64 cairn_fork(i64 group) { return cairn_call4(S_FORK,(u64)group,0,0,0); }
@@ -1016,6 +1020,19 @@ static int clone_cmd(int ac,char **av) {
     i64 e=U(S_CLONE,fd,av[2+replace],replace?CLONE_REPLACE:0);
     U(S_CLOSE,fd,0,0); return e<0?error("clone",e):0;
 }
+static int move_cmd(int ac,char **av) {
+    MovePair moves[MOVE_CAP]; int n,replace=0;
+    if(same(av[0],"swap")) {
+        if(ac!=3) return error("swap A B",-E_INVAL);
+        moves[0]=(MovePair){av[1],av[2]}; moves[1]=(MovePair){av[2],av[1]}; n=2;
+    } else {
+        replace=ac>1 && same(av[1],"-f"); int at=1+replace;
+        if(ac<=at || (ac-at)%2 || (ac-at)/2>MOVE_CAP) return error("mvset [-f] FROM TO ...",-E_INVAL);
+        n=(ac-at)/2;
+        for(int i=0;i<n;++i) moves[i]=(MovePair){av[at+2*i],av[at+2*i+1]};
+    }
+    i64 e=U(S_MOVESET,moves,n,replace?MOVE_REPLACE:0); return e<0?error(av[0],e):0;
+}
 static int fswatch_cmd(int ac,char **av) {
     u64 count=0;
     if(ac<2 || ac>3 || (ac==3 && !parse_num(av[2],&count))) return error("fswatch PATH [COUNT]",-E_INVAL);
@@ -1131,6 +1148,7 @@ static int builtin(int ac, char **av) {
               "Storage: volume, sync, scrub [status]; /tmp is volatile, /vault is committed by sync\n"
               "Sparse files: extents FILE, resize FILE BYTES, punch FILE OFFSET BYTES, writeat FILE OFFSET < INPUT\n"
               "Snapshots: clone [-f] SOURCE DEST; changes: fswatch PATH [COUNT]\n"
+              "Atomic names: swap A B, mvset [-f] FROM TO [FROM TO ...]\n"
               "Hash: sha256 [FILE...], treehash FILE [WORKERS]\n"
               "CPU: ps, cpu, mmu, mem, uptime, maps [PID], trace [SEQ], contracts\n"
               "Scheduling: rt HART BUDGET_US PERIOD_US CMD..., weight PID N, pin PID MASK\n"
@@ -1140,6 +1158,7 @@ static int builtin(int ac, char **av) {
               "Shell: | < > >> & ; && ||   Arguments: $0..$9 $# $$ $?   Interrupt: ^C\n");
     } else if(same(cmd,"fswatch")) return fswatch_cmd(ac,av);
     else if(same(cmd,"clone")) return clone_cmd(ac,av);
+    else if(same(cmd,"swap") || same(cmd,"mvset")) return move_cmd(ac,av);
     else if(same(cmd,"extents") || same(cmd,"punch") || same(cmd,"writeat") || same(cmd,"resize")) return range_cmd(ac,av);
     else if(same(cmd,"cp") || same(cmd,"mv")) {
         if(ac!=3) return error(cmd,-E_INVAL);
@@ -2699,14 +2718,27 @@ static void block_reap(void) {
         block_dead(); return;
     }
 }
-static int boot_read_block(u64 block,void *dst) {
-    int i=block_submit(IO_BOOT,0,B_READ,block,NIL); if(i<0) return i;
-    block_kick();
-    while(disk.req[i].state==Q_FLY) block_reap();
-    int e=disk.req[i].result;
-    if(!e) memcpy(dst,disk.buf[i],PAGE);
-    block_release(&disk.req[i],IO_BOOT); return e;
+/* Fill a window with one doorbell. Drain every accepted request even
+ * after an error; a fallback bank must inherit a completely idle queue. */
+static int boot_read_batch(u64 block,u8 **dst,u32 n) {
+    u32 slot[VQ_JOBS],sent=0; int err=0;
+    if(!n || n>disk.slots) return -E_INVAL;
+    for(;sent<n;++sent) {
+        int i=block_submit(IO_BOOT,sent,B_READ,block+sent,NIL);
+        if(i<0) { err=i; break; }
+        slot[sent]=(u32)i;
+    }
+    if(sent) block_kick();
+    for(u32 j=0;j<sent;++j) {
+        u32 i=slot[j]; BReq *r=&disk.req[i];
+        while(r->state==Q_FLY) block_reap();
+        if(r->result<0) err=r->result;
+        else memcpy(dst[j],disk.buf[i],PAGE);
+        block_release(r,IO_BOOT);
+    }
+    return err;
 }
+static int boot_read_block(u64 block,u8 *dst) { return boot_read_batch(block,&dst,1); }
 
 enum { N_FREE,N_IMAGE,N_TMP,N_VAULT };
 /* One journal, not a queue per subscriber. A dup, fork or port transfer
@@ -2974,9 +3006,14 @@ static void discard_recovery(void) {
     vault.live_files=vault.live_pages=0;
 }
 static int load_bank(u32 bank,Seal seal) {
-    u32 bytes=index_bytes(seal.nf,seal.np),blocks=(u32)(UP(bytes)/PAGE);
+    u32 blocks=(u32)index_blocks(seal.nf,seal.np); u8 *dst[VQ_JOBS];
     u64 start=bank_start(bank)+1,payload=start+blocks;
-    for(u32 j=0;j<blocks;++j) if(boot_read_block(start+j,vault.manifest+j*PAGE)<0) return -E_IO;
+    for(u32 j=0;j<blocks;) {
+        u32 k=(u32)smaller(disk.slots,blocks-j);
+        for(u32 t=0;t<k;++t) dst[t]=vault.manifest+(j+t)*PAGE;
+        if(boot_read_batch(start+j,dst,k)<0) return -E_IO;
+        j+=k;
+    }
     if(!valid_manifest(vault.manifest,seal)) return BANK_INVALID;
     u32 slots=0,frames=seal.np;
     for(u32 i=0;i<COUNT(nodes);++i) slots+=nodes[i].kind==N_FREE;
@@ -2993,14 +3030,21 @@ static int load_bank(u32 bank,Seal seal) {
         ++vault.live_files; n->len=len;
         if(nr && !(n->indirect=page_alloc())) return -E_NOMEM;
         u64 *tab=(u64 *)n->indirect;
-        for(u32 j=0;j<nr;++j,++cursor) {
-            u8 *entry=pages+cursor*PAGE_REC; u32 idx=get32(entry);
-            u64 pa=page_alloc_raw(); if(!pa) return -E_NOMEM;
-            tab[idx]=pa; ++n->npages; ++vault.live_pages;
-            if(boot_read_block(payload+cursor,(void *)pa)<0) return -E_IO;
-            if(crc32c((void *)pa,PAGE)!=get32(entry+4)) return BANK_INVALID;
-            u64 tail=len-(u64)idx*PAGE;
-            if(tail<PAGE) memset((u8 *)pa+tail,0,PAGE-tail);
+        for(u32 j=0;j<nr;) {
+            u32 k=(u32)smaller(disk.slots,nr-j);
+            for(u32 t=0;t<k;++t) {
+                u32 idx=get32(pages+(cursor+t)*PAGE_REC);
+                u64 pa=page_alloc_raw(); if(!pa) return -E_NOMEM;
+                dst[t]=(u8 *)pa; tab[idx]=pa; ++n->npages; ++vault.live_pages;
+            }
+            if(boot_read_batch(payload+cursor,dst,k)<0) return -E_IO;
+            for(u32 t=0;t<k;++t) {
+                const u8 *entry=pages+(cursor+t)*PAGE_REC;
+                if(crc32c(dst[t],PAGE)!=get32(entry+4)) return BANK_INVALID;
+                u64 tail=len-(u64)get32(entry)*PAGE;
+                if(tail<PAGE) memset(dst[t]+tail,0,PAGE-tail);
+            }
+            cursor+=k; j+=k;
         }
     }
     return cursor==seal.np?0:BANK_INVALID;
@@ -4153,17 +4197,45 @@ static i64 profile_call(Task *self,u64 pid,u64 arg,int configure) {
     }
     return copyout(self,arg,&s,sizeof(s));
 }
-static i64 rename_call(Task *p,u64 src,u64 dst) {
-    char a[PATH_CAP],b[PATH_CAP]; int e=fetch_path(p,src,a); if(e<0) return e;
-    e=fetch_path(p,dst,b); if(e<0) return e;
-    Inode *n=node_find(a),*other=node_find(b); if(!n) return -E_NOENT;
+typedef struct { Inode *node,*victim; char dest[PATH_CAP]; } MoveStep;
+static int prepare_move(Task *p,MoveStep *s,u64 from,u64 to) {
+    char src[PATH_CAP]; int e=fetch_path(p,from,src); if(e<0) return e;
+    e=fetch_path(p,to,s->dest); if(e<0) return e;
+    Inode *n=node_find(src); if(!n) return -E_NOENT;
     if(!mutable_node(n) || (n->kind==N_VAULT && !vault_writable())) return -E_ROFS;
-    if(!prefix(b,n->kind==N_VAULT?"/vault/":"/tmp/")) return -E_XDEV;
-    if(n==other) return 0;
-    if(other) { if(other->kind!=n->kind) return -E_ROFS; unlink_node(other); }
-    strput(n->path,sizeof(n->path),b); if(n->kind==N_VAULT) vault_changed();
-    fs_change(FS_RENAME,a,b,0,n->len);
+    if(!prefix(s->dest,n->kind==N_VAULT?"/vault/":"/tmp/")) return -E_XDEV;
+    s->node=n; s->victim=node_find(s->dest); return 0;
+}
+/* Resolve all names in the original namespace. A destination that is
+ * itself moving is not a victim: cycles need neither a spare inode nor
+ * a temporary name. The world lock spans validation and publication. */
+static i64 publish_moves(MoveStep *m,u32 n,int replace) {
+    for(u32 i=0;i<n;++i) {
+        if(m[i].node->kind!=m[0].node->kind) return -E_XDEV;
+        for(u32 j=0;j<i;++j)
+            if(m[i].node==m[j].node || same(m[i].dest,m[j].dest)) return -E_INVAL;
+        for(u32 j=0;j<n;++j) if(m[i].victim==m[j].node) { m[i].victim=NIL; break; }
+        if(m[i].victim && !replace) return -E_EXIST;
+        if(m[i].victim && m[i].victim->kind!=m[i].node->kind) return -E_ROFS;
+    }
+    for(u32 i=0;i<n;++i) if(m[i].victim) unlink_node(m[i].victim);
+    int changed=0;
+    for(u32 i=0;i<n;++i) {
+        Inode *f=m[i].node; if(same(f->path,m[i].dest)) continue;
+        fs_change(FS_RENAME,f->path,m[i].dest,0,f->len);
+        strput(f->path,sizeof(f->path),m[i].dest); changed=1;
+    }
+    if(changed && m[0].node->kind==N_VAULT) vault_changed();
     return 0;
+}
+static i64 moveset_call(Task *p,u64 addr,u64 count,u64 flags) {
+    if(!count || count>MOVE_CAP || (flags&~(u64)MOVE_REPLACE)) return -E_INVAL;
+    MovePair pairs[MOVE_CAP]; MoveStep m[MOVE_CAP];
+    int e=copyin(p,pairs,addr,count*sizeof(*pairs)); if(e<0) return e;
+    for(u32 i=0;i<count;++i) {
+        e=prepare_move(p,&m[i],(u64)pairs[i].from,(u64)pairs[i].to); if(e<0) return e;
+    }
+    return publish_moves(m,(u32)count,flags&MOVE_REPLACE);
 }
 static i64 system_call(Task *p) {
     u64 a=p->f.x[10],b=p->f.x[11],c=p->f.x[12],op=p->f.x[17];
@@ -4171,7 +4243,7 @@ static i64 system_call(Task *p) {
     switch(op) {
     case S_ABI: {
         CairnAbi v={sizeof(v),2,1,S_COUNT,PAGE,online,FD_COUNT,VMA_CAP,
-            ABI_VM|ABI_PORTS|ABI_EDF|ABI_PROFILE|ABI_FILE_RANGES|ABI_WATCH|
+            ABI_VM|ABI_PORTS|ABI_EDF|ABI_PROFILE|ABI_FILE_RANGES|ABI_WATCH|ABI_MOVESET|
             (disk.slots && !disk.dead?ABI_DISK:0)|(fp_ok?ABI_FD_REGS:0)};
         e=copyout(p,a,&v,smaller(b,sizeof(v))); return e<0?(i64)e:(i64)sizeof(v);
     }
@@ -4232,7 +4304,10 @@ static i64 system_call(Task *p) {
                      scrub.bad_block,(u64)-scrub.error};
         return copyout(p,a,&v,sizeof(v));
     }
-    case S_RENAME: return rename_call(p,a,b);
+    case S_MOVESET: return moveset_call(p,a,b,c);
+    case S_RENAME: {
+        MoveStep m; e=prepare_move(p,&m,a,b); return e<0?e:publish_moves(&m,1,1);
+    }
     case S_SEEK: {
         File *f=a<FD_COUNT?p->fds[a]:NIL; if(!f) return -E_BADF;
         if(f->kind!=F_NODE && f->kind!=F_MEM) return -E_SPIPE;

@@ -44,7 +44,7 @@ def measure(root, name, build):
                 samples.append({})
             samples[-1][k] = int(v)
         expected = {"dispatch_us", "lookup_us", "pipe_us", "pipe_reads", "zero_read_us", "zero_frames",
-                    "read_then_write_us"}
+                    "read_then_write_us", "unaligned_read_us", "crowded_us"}
         if len(samples) != 3 or any(s.keys() != expected for s in samples):
             raise AssertionError(samples)
         result = {k: statistics.median(s[k] for s in samples) for k in expected}

@@ -107,6 +107,7 @@ def check_smp():
         expect_line(guest.command("cat /bin/sh | sha256"), f"{digest}  -")
         expect_line(guest.command("volume"), "/vault: absent")
         expect_line(guest.command("/storage-check"), "storage and notification contracts passed")
+        guest.command("/runtime-check")
 
 
 def tool(*args, status=0):
@@ -178,13 +179,31 @@ def check_disk(root):
         first_page, count = struct.unpack_from("<II", shell, 168)
         if count < 8:
             raise AssertionError("fixture does not exercise a full read window")
-        payload = start + 1 + (176 * files + 8 * pages + 4095) // 4096 + first_page + 4
+        payload = start + 1 + (176 * files + 8 * pages + 4095) // 4096 + first_page + 5
         f.seek(payload * 4096)
         first = f.read(1)[0]
         f.seek(payload * 4096)
         f.write(bytes([first ^ 1]))
     if f"payload checksum mismatch at block {payload}" not in tool("verify", damaged, status=1):
         raise AssertionError("offline verification did not identify the bad block")
+    # A device EIO is not a CRC mismatch. Localize a failed multi-page
+    # request: a transient error recovers, a persistent one protects the
+    # unreadable newer bank by allowing only a read-only fallback.
+    for once in (True, False):
+        config = root / "blkdebug.conf"
+        once_flag = "on" if once else "off"
+        config.write_text('[inject-error]\nevent = "read_aio"\nerrno = "5"\n'
+                          f'sector = "{payload*8}"\nonce = "{once_flag}"\n')
+        with Guest("media-once" if once else "media-persistent", 1,
+                   f"blkdebug:{config}:{disk}") as guest:
+            volume = guest.command("volume")
+            if once:
+                expect_line(volume, "/vault: read/write")
+                expect_line(guest.command("cat /vault/file"), "after")
+            else:
+                expect_line(volume, "/vault: read-only")
+                expect_line(guest.command("cat /vault/file"), "before")
+                guest.command("echo no > /vault/file", status=1)
     recovered = root / "recovered"
     tool("extract", damaged, "/vault/file", recovered, 2)
     if recovered.read_bytes() != b"before\n":

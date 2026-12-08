@@ -16,6 +16,29 @@ static void metric(const char *name,u64 value) {
 }
 #define REQUIRE(x) do { if(!(x)) { metric("failed_line",__LINE__); return 1; } } while(0)
 static u64 now(void) { return cairn_call4(S_CLOCK,0,0,0,0); }
+static volatile u32 private_id;
+static int crowded(void) {
+    MapRequest m={0,PAGE,0,M_READ|M_WRITE|M_SHARED,-1};
+    i64 va=cairn_map(&m); REQUIRE(va>0); u32 *gate=(u32 *)va; i32 ids[40],status;
+    for(u32 i=0;i<COUNT(ids);++i) {
+        i64 child=cairn_fork(0); REQUIRE(child>=0);
+        if(!child) {
+            private_id=i+1;
+            while(!__atomic_load_n(gate,__ATOMIC_ACQUIRE)) {
+                i64 r=cairn_futex(gate,FX_WAIT,0,FOREVER_US); if(r<0 && r!=-E_AGAIN) cairn_exit(1);
+            }
+            for(u32 j=0;j<64;++j) {
+                cairn_call4(S_YIELD,0,0,0,0); if(private_id!=i+1) cairn_exit(1);
+            }
+            cairn_exit(0);
+        }
+        ids[i]=(i32)child;
+    }
+    u64 t=now(); __atomic_store_n(gate,1,__ATOMIC_RELEASE);
+    REQUIRE(cairn_futex(gate,FX_WAKE,COUNT(ids),0)>=0);
+    for(u32 i=0;i<COUNT(ids);++i) REQUIRE(cairn_wait(ids[i],&status,0)==ids[i] && !status);
+    metric("crowded_us",now()-t); REQUIRE(!cairn_unmap((void *)va,PAGE)); return 0;
+}
 static void filename(char *s,u32 i) {
     memcpy(s,"/tmp/build-output-000",22);
     s[18]+=(char)(i/100); s[19]+=(char)(i/10%10); s[20]+=(char)(i%10);
@@ -33,6 +56,14 @@ static int cpu_work(void) {
     t=now();
     for(u32 i=0;i<12000;++i) REQUIRE(cairn_call4(S_GETPID,0,0,0,0)>0);
     metric("dispatch_us",now()-t);
+    int fd=cairn_open("/tmp/records",O_CREATE|O_READ|O_WRITE); REQUIRE(fd>=0);
+    REQUIRE(cairn_pwrite(fd,pattern,PAGE,0)==PAGE && cairn_pwrite(fd,pattern,PAGE,PAGE)==PAGE);
+    t=now();
+    for(u32 i=0;i<2048;++i) {
+        u32 offset=1+i%7; REQUIRE(cairn_pread(fd,buffer,PAGE,offset)==PAGE);
+        REQUIRE(buffer[0]==pattern[offset] && buffer[PAGE-1]==pattern[offset-1]);
+    }
+    metric("unaligned_read_us",now()-t); cairn_close(fd);
 
     i32 fds[2],status; u64 bytes=0,reads=0; t=now();
     REQUIRE(!cairn_call4(S_PIPE,(u64)fds,0,0,0));
@@ -65,7 +96,7 @@ static int cpu_work(void) {
     for(u64 i=0;i<len;i+=PAGE) p[i]=1;
     metric("read_then_write_us",elapsed+now()-t);
     REQUIRE(!cairn_unmap((void *)va,len));
-    return 0;
+    return crowded();
 }
 static int populate(void) {
     int fd=cairn_open("/vault/data",O_READ|O_WRITE|O_CREATE|O_EXCL); REQUIRE(fd>=0);

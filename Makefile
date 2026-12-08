@@ -31,23 +31,22 @@ build/mkvol: cairn.c | build
 build/vaultctl: cairn.c | build
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DCAIRN_VAULTCTL $< -o $@
 
-build/sdk/storage-check: tests/storage.c cairn.c build/user.ld
+build/sdk/storage-check: tests/storage.c
+build/sdk/runtime-check: tests/runtime.c
+build/sdk/bench: tests/workload.c
+build/sdk/storage-check build/sdk/runtime-check build/sdk/bench: cairn.c build/user.ld
 	mkdir -p build/sdk
-	$(RVCC) $(RVFLAGS) $(RVLINK) -Wl,-T,build/user.ld,-s $< -lgcc -o $@
+	$(RVCC) $(RVFLAGS) $(RVLINK) -Wl,-T,build/user.ld,-s $(filter tests/%.c,$^) -lgcc -o $@
 
-build/checks.tar: build/sdk/storage-check
-	tar --format=ustar -C build/sdk -cf $@ storage-check
-
-build/sdk/bench: tests/workload.c cairn.c build/user.ld
-	mkdir -p build/sdk
-	$(RVCC) $(RVFLAGS) $(RVLINK) -Wl,-T,build/user.ld,-s $< -lgcc -o $@
+build/checks.tar: build/sdk/storage-check build/sdk/runtime-check
+	tar --format=ustar -C build/sdk -cf $@ storage-check runtime-check
 
 build/bench.tar: build/sdk/bench
 	tar --format=ustar -C build/sdk -cf $@ bench
 
 KIT := README.md docs/storage.md cairn.c Makefile build/cairn.elf build/init.elf \
 	build/mkvol build/vaultctl build/user.ld build/kernel.ld tests/storage.c \
-	tests/boot.py tests/host_interop.py .github/workflows/verify.yml
+	tests/runtime.c tests/workload.c tests/compare.py tests/boot.py tests/host_interop.py .github/workflows/verify.yml
 kit: build/cairn-rv64.tar.gz
 build/cairn-rv64.tar.gz: $(KIT)
 	tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \

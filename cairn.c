@@ -352,6 +352,21 @@ static void copy_forward(u8 *d,const u8 *s,usize n) {
             *(MemWord *)d=*(const MemWord *)s;
             d+=sizeof(MemWord); s+=sizeof(MemWord); n-=sizeof(MemWord);
         }
+    } else if(n>=64) {
+        /* RV64 does not require fast or even supported unaligned LD/SD.
+         * Peel into the source range before aligning down. Keep one word
+         * of lookahead inside the range, even next to an unmapped page. */
+        while((usize)d&WORD_MASK) { *d++=*s++; --n; }
+        for(usize i=0;i<sizeof(MemWord);++i) *d++=*s++;
+        n-=sizeof(MemWord);
+        usize skew=(usize)s&WORD_MASK,shift=8*skew;
+        const MemWord *r=(const MemWord *)((usize)s-skew);
+        MemWord low=*r++;
+        while(n>=2*sizeof(MemWord)) {
+            MemWord high=*r++;
+            *(MemWord *)d=(low>>shift)|(high<<(8*sizeof(MemWord)-shift));
+            low=high; d+=sizeof(MemWord); s+=sizeof(MemWord); n-=sizeof(MemWord);
+        }
     }
     while(n--) *d++=*s++;
 }
@@ -2257,6 +2272,7 @@ typedef struct Task {
     LoadRange image[32];
     ExecView *executable;
     u64 space_id,vm_revision,code_revision;
+    u8 asid_hint[HART_COUNT];
     u32 images;
     Contract rt;
     ProfileInfo profile;
@@ -2308,15 +2324,17 @@ typedef struct { u64 satp,asid; int flush,insn; } SwitchPlan;
 static SwitchPlan translation_plan(Cpu *c,Task *p) {
     SwitchPlan a={BIT(63)|(p->root>>12),0,1,1};
     if(!c->asids) { ++c->tlb_full; ++c->i_fences; return a; }
-    u32 i=0;
-    while(i<c->asids && c->translation[i].sid!=p->space_id) ++i;
-    if(i==c->asids) {
+    /* A space can have only one slot on this hart. Eviction need not
+     * update another task: validate its hint against the full identity. */
+    u32 i=p->asid_hint[c->id];
+    if(i>=c->asids || c->translation[i].sid!=p->space_id) {
         for(;;) {
             i=c->hand; c->hand=(c->hand+1)%c->asids;
             if(!c->translation[i].sid || !c->translation[i].recent) break;
             c->translation[i].recent=0;
         }
-        c->translation[i].sid=p->space_id; ++c->tlb_installs; ++c->i_fences;
+        c->translation[i].sid=p->space_id; p->asid_hint[c->id]=(u8)i;
+        ++c->tlb_installs; ++c->i_fences;
     } else {
         a.insn=c->translation[i].code!=p->code_revision;
         if(a.insn) ++c->i_fences;

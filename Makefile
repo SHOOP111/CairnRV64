@@ -38,6 +38,13 @@ build/sdk/storage-check: tests/storage.c cairn.c build/user.ld
 build/checks.tar: build/sdk/storage-check
 	tar --format=ustar -C build/sdk -cf $@ storage-check
 
+build/sdk/bench: tests/workload.c cairn.c build/user.ld
+	mkdir -p build/sdk
+	$(RVCC) $(RVFLAGS) $(RVLINK) -Wl,-T,build/user.ld,-s $< -lgcc -o $@
+
+build/bench.tar: build/sdk/bench
+	tar --format=ustar -C build/sdk -cf $@ bench
+
 KIT := README.md docs/storage.md cairn.c Makefile build/cairn.elf build/init.elf \
 	build/mkvol build/vaultctl build/user.ld build/kernel.ld tests/storage.c \
 	tests/boot.py tests/host_interop.py .github/workflows/verify.yml

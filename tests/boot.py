@@ -18,14 +18,19 @@ PROMPT = b"cairn$ "
 
 
 class Guest:
-    def __init__(self, name, harts, disk=None, initrd=None, readonly=False):
+    def __init__(self, name, harts, disk=None, initrd=None, readonly=False, *,
+                 kernel=BUILD / "cairn.elf", icount=False, qmp=None):
         args = ["qemu-system-riscv64", "-machine", "virt", "-m", "128M",
                 "-smp", str(harts), "-display", "none", "-monitor", "none",
-                "-serial", "stdio", "-bios", "default", "-kernel", str(BUILD / "cairn.elf")]
+                "-serial", "stdio", "-bios", "default", "-kernel", str(kernel)]
+        if icount:
+            args += ["-icount", "shift=3,sleep=off"]
+        if qmp:
+            args += ["-qmp", f"unix:{qmp},server=on,wait=off"]
         if disk:
             args += ["-global", "virtio-mmio.force-legacy=false",
                      "-drive", f"if=none,id=v,format=raw,file={disk},readonly={'on' if readonly else 'off'}",
-                     "-device", "virtio-blk-device,drive=v"]
+                     "-device", "virtio-blk-device,drive=v" + (",request-merging=off" if qmp else "")]
         if initrd:
             args += ["-initrd", str(initrd)]
         logs = BUILD / "logs"

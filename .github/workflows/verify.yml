@@ -24,6 +24,21 @@ jobs:
         run: make -j2 all build/checks.tar
       - name: Exercise the guest over its serial console
         run: python3 tests/boot.py --keep-volume build/verified.cairn
+      - name: Check out the fixed v2.1.0 performance reference
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 6c9a69149a1a4469fa8c0e0e7cd2a618c37566b9
+          path: reference
+          persist-credentials: false
+      - name: Compare RV64 workloads, disk traffic and offline verification
+        run: |
+          make -C reference -j2 all
+          make build/bench.tar
+          python3 tests/compare.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: performance-report
+          path: build/performance.json
       - name: Keep serial transcripts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

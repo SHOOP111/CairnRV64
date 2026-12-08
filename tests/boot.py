@@ -1,5 +1,6 @@
 """End-to-end checks via the real OpenSBI boot and serial shell. No host mocks."""
 
+import argparse
 import hashlib
 import os
 from pathlib import Path
@@ -197,6 +198,11 @@ def check_disk(root):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--keep-volume", type=Path, help="retain the clean guest image for host-tool interop")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         check_smp()
         check_disk(Path(tmp))
+        if args.keep_volume:
+            shutil.copyfile(Path(tmp) / "volume.cairn", args.keep_volume)

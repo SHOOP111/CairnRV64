@@ -6,7 +6,7 @@ RVFLAGS := -march=rv64imac_zicsr_zifencei -mabi=lp64 -mcmodel=medany \
 	-fno-pic -fno-pie -fno-unwind-tables -fno-asynchronous-unwind-tables
 RVLINK := -nostdlib -static -no-pie -Wl,--build-id=none
 
-.PHONY: all
+.PHONY: all kit
 .DELETE_ON_ERROR:
 all: build/cairn.elf build/mkvol build/vaultctl
 
@@ -37,3 +37,11 @@ build/sdk/storage-check: tests/storage.c cairn.c build/user.ld
 
 build/checks.tar: build/sdk/storage-check
 	tar --format=ustar -C build/sdk -cf $@ storage-check
+
+KIT := README.md docs/storage.md cairn.c Makefile build/cairn.elf build/init.elf \
+	build/mkvol build/vaultctl build/user.ld build/kernel.ld tests/storage.c \
+	tests/boot.py tests/host_interop.py .github/workflows/verify.yml
+kit: build/cairn-rv64.tar.gz
+build/cairn-rv64.tar.gz: $(KIT)
+	tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+	    --transform='s,^,cairn-rv64/,' -czf $@ $(KIT)

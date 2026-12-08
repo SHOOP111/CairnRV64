@@ -13,7 +13,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Install the RV64 toolchain, QEMU and firmware
         run: |
           sudo apt-get update -qq
@@ -21,17 +23,73 @@ jobs:
       - name: Cross-compile the supervisor and native shell; build host utilities
         run: make -j2 all build/checks.tar
       - name: Exercise the guest over its serial console
-        run: python3 tests/boot.py
+        run: python3 tests/boot.py --keep-volume build/verified.cairn
       - name: Keep serial transcripts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: serial-transcripts
           path: build/logs/
           if-no-files-found: ignore
-      - name: Package the verified kernel and tools
-        run: tar -C build -czf build/cairn-rv64.tar.gz cairn.elf init.elf user.ld mkvol vaultctl
-      - uses: actions/upload-artifact@v4
+      - name: Share the guest-written volume with the Windows recovery job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: interop-fixture
+          retention-days: 1
+          path: |
+            build/verified.cairn
+            build/init.elf
+      - name: Package the verified kernel, SDK and Linux host tools
+        run: make kit
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cairn-rv64
           path: build/cairn-rv64.tar.gz
+
+  windows:
+    name: Native Windows recovery tools
+    needs: verify
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: interop-fixture
+          path: build
+      - name: Compile the Windows utilities
+        run: |
+          clang -std=c11 -O2 -Wall -Wextra -Werror -D_CRT_SECURE_NO_WARNINGS -DCAIRN_MKVOL cairn.c -o build/mkvol.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          clang -std=c11 -O2 -Wall -Wextra -Werror -D_CRT_SECURE_NO_WARNINGS -DCAIRN_VAULTCTL cairn.c -o build/vaultctl.exe
+      - name: Recover the Linux guest's executable byte for byte
+        run: python tests/host_interop.py
+      - run: Compress-Archive -LiteralPath build/mkvol.exe,build/vaultctl.exe,docs/storage.md -DestinationPath build/cairn-windows-x64.zip
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cairn-windows-x64
+          path: build/cairn-windows-x64.zip
+
+  release:
+    name: Publish verified kits
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [verify, windows]
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: cairn-*
+          merge-multiple: true
+      - name: Attach packages and checksums to the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum cairn-rv64.tar.gz cairn-windows-x64.zip > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Cairn RV64 $GITHUB_REF_NAME" --generate-notes \
+            --notes "Bootable RV64 kernel, native SDK, and Linux and Windows x64 volume tools. Both packages were built and verified by this tagged workflow. SHA256SUMS covers both downloads." \
+            cairn-rv64.tar.gz cairn-windows-x64.zip SHA256SUMS

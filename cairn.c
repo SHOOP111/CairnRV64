@@ -46,6 +46,10 @@
  * fallback is read-only. RAM-only boot still works without a disk or archive.
  * Up to 128 named vault files, 2 MiB per file, and 8192 allocated data pages fit in
  * a generation, subject to the bank size. Holes cost no disk blocks.
+ * ABI 2.1 adds positioned I/O, sparse ranges, copy-on-write file clones,
+ * atomic rename sets and pollable filesystem watches. Volume v2 remains
+ * unchanged. For offline recovery, compile this file with -DCAIRN_VAULTCTL;
+ * it verifies, compares and exports generations without writing the image.
  *
  * Native SDK: define CAIRN_NATIVE and include this file in an RV64
  * translation unit. Define CAIRN_NATIVE_ENTRY in exactly one such unit;
@@ -60,6 +64,9 @@
  *   rt 0 1000 10000 sample 100 20 > /tmp/hart.csv
  *   take builds /tmp/received &
  * Once ports lists the receiver, share builds /bin/sh sends it the file.
+ *   clone /vault/live /tmp/work && echo revision | writeat /tmp/work 8192
+ *   clone /tmp/work /vault/staged && swap /vault/staged /vault/live && sync
+ *   fswatch /vault
  *
  * Kernel invariants:
  *   - One running hart per address space. Kernel stacks belong to harts,
@@ -426,7 +433,9 @@ static inline void cairn_mutex_unlock(CairnMutex *m) {
 }
 #else /* implementation, not an SDK include */
 #ifndef CAIRN_MKVOL
-static inline usize slen(const char *s) { usize n=0; while (s[n]) ++n; return n; }
+#ifndef CAIRN_VAULTCTL
+static usize slen(const char *s) { usize n=0; while (s[n]) ++n; return n; }
+#endif
 static inline usize nlen(const char *s,usize n) { usize i=0; while(i<n && s[i]) ++i; return i; }
 static int same(const char *a, const char *b) {
     while (*a && *a == *b) { ++a; ++b; } return *a == *b;
@@ -435,11 +444,13 @@ static int prefix(const char *s, const char *p) {
     while (*p) if (*s++ != *p++) return 0;
     return 1;
 }
-static inline void strput(char *d, usize cap, const char *s) {
+#ifndef CAIRN_VAULTCTL
+static void strput(char *d, usize cap, const char *s) {
     if (!cap) return;
     while (--cap && *s) *d++ = *s++;
     *d = 0;
 }
+#endif
 static u64 smaller(u64 a, u64 b) { return a<b?a:b; }
 static inline u64 larger(u64 a, u64 b) { return a>b?a:b; }
 

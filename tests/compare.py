@@ -34,13 +34,18 @@ def measure(root, name, build):
     disk = root / (name + ".cairn")
     subprocess.run([build / "mkvol", disk, "64"], check=True)
     with Guest("bench-" + name, 1, initrd=BUILD / "bench.tar", kernel=build / "cairn.elf", icount=True) as vm:
-        samples = []
-        for _ in range(3):
-            out = vm.command("/bench")
-            samples.append({k: int(v) for k, v in re.findall(r"^(\w+)=(\d+)$", out, re.M)})
+        vm.proc.stdin.write(b"/bench && /bench && /bench && echo benchmark-ok ; halt\n")
+        out = vm.until(b"\nbenchmark-ok\r\n", timeout=60)
+        if vm.proc.wait(timeout=12) != 0:
+            raise RuntimeError("icount guest did not halt cleanly")
+        samples = [{}]
+        for k, v in re.findall(r"^(\w+)=(\d+)$", out, re.M):
+            if k in samples[-1]:
+                samples.append({})
+            samples[-1][k] = int(v)
         expected = {"dispatch_us", "lookup_us", "pipe_us", "pipe_reads", "zero_read_us", "zero_frames",
                     "read_then_write_us"}
-        if any(s.keys() != expected for s in samples):
+        if len(samples) != 3 or any(s.keys() != expected for s in samples):
             raise AssertionError(samples)
         result = {k: statistics.median(s[k] for s in samples) for k in expected}
     qmp = root / (name + ".sock")

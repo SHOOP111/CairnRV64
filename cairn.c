@@ -328,6 +328,12 @@ void *memset(void *dst, int c, usize n) {
     if(n>=sizeof(MemWord)) {
         while((usize)d&WORD_MASK) { *d++=(u8)c; --n; }
         MemWord fill=((MemWord)-1/255)*(u8)c;
+        while(n>=8*sizeof(fill)) {
+            MemWord *w=(MemWord *)d;
+            w[0]=fill; w[1]=fill; w[2]=fill; w[3]=fill;
+            w[4]=fill; w[5]=fill; w[6]=fill; w[7]=fill;
+            d+=8*sizeof(fill); n-=8*sizeof(fill);
+        }
         while(n>=sizeof(fill)) { *(MemWord *)d=fill; d+=sizeof(fill); n-=sizeof(fill); }
     }
     while(n--) *d++=(u8)c;
@@ -336,6 +342,12 @@ void *memset(void *dst, int c, usize n) {
 static void copy_forward(u8 *d,const u8 *s,usize n) {
     if(n>=sizeof(MemWord) && !(((usize)d^(usize)s)&WORD_MASK)) {
         while((usize)d&WORD_MASK) { *d++=*s++; --n; }
+        while(n>=8*sizeof(MemWord)) {
+            MemWord *w=(MemWord *)d; const MemWord *v=(const MemWord *)s;
+            w[0]=v[0]; w[1]=v[1]; w[2]=v[2]; w[3]=v[3];
+            w[4]=v[4]; w[5]=v[5]; w[6]=v[6]; w[7]=v[7];
+            d+=8*sizeof(*w); s+=8*sizeof(*w); n-=8*sizeof(*w);
+        }
         while(n>=sizeof(MemWord)) {
             *(MemWord *)d=*(const MemWord *)s;
             d+=sizeof(MemWord); s+=sizeof(MemWord); n-=sizeof(MemWord);
@@ -444,6 +456,13 @@ static int prefix(const char *s, const char *p) {
     while (*p) if (*s++ != *p++) return 0;
     return 1;
 }
+#if !defined(CAIRN_USER)
+static u32 path_hash(const char *s) {
+    u32 h=2166136261U;
+    while(*s) h=(h^(u8)*s++)*16777619U;
+    return h;
+}
+#endif
 #ifndef CAIRN_VAULTCTL
 static void strput(char *d, usize cap, const char *s) {
     if (!cap) return;
@@ -538,14 +557,20 @@ static Seal decode_seal(const u8 *s,u64 bank) {
  * Only a geometry-checked seal may supply counts to this decoder. */
 static int valid_manifest(const u8 *manifest,Seal s) {
     if(crc32c(manifest,index_bytes(s.nf,s.np))!=s.crc) return 0;
-    u32 cursor=0; const u8 *pages=manifest+s.nf*NAME_REC;
+    u8 seen[256]={0}; u32 cursor=0; const u8 *pages=manifest+s.nf*NAME_REC;
+    _Static_assert(VOL_FILES<COUNT(seen) && VOL_FILES<=255,"bounded manifest name index");
     for(u32 i=0;i<s.nf;++i) {
         const u8 *f=manifest+i*NAME_REC; char path[PATH_CAP];
         u64 len=get64(f+PATH_CAP); u32 nr=get32(f+PATH_CAP+12);
         if(nlen((const char *)f,PATH_CAP)==PATH_CAP || canonical((const char *)f,path)<0 ||
            !same(path,(const char *)f) || !prefix(path,"/vault/") || len>OBJECT_BYTES ||
            get32(f+PATH_CAP+8)!=cursor || nr>s.np-cursor || nr>(len+PAGE-1)/PAGE) return 0;
-        for(u32 j=0;j<i;++j) if(same(path,(const char *)manifest+j*NAME_REC)) return 0;
+        u32 slot=path_hash(path)%COUNT(seen);
+        while(seen[slot]) {
+            if(same(path,(const char *)manifest+(seen[slot]-1)*NAME_REC)) return 0;
+            slot=(slot+1)%COUNT(seen);
+        }
+        seen[slot]=(u8)(i+1);
         u32 previous=0;
         for(u32 j=0;j<nr;++j,++cursor) {
             u32 index=get32(pages+cursor*PAGE_REC);
@@ -1912,7 +1937,11 @@ static void page_put(u64 pa) {
 enum { V_V=1, V_R=2, V_W=4, V_X=8, V_U=16, V_G=32, V_A=64, V_D=128, V_COW=256, V_SHARED=512 };
 #define V_LEAF (V_R|V_W|V_X)
 static u64 kroot;
+/* This dedicated, kernel-read-only page is never part of the allocator.
+ * No number of zero aliases or forks consumes a finite frame refcount. */
+static const u8 demand_zero[PAGE] __attribute__((aligned(PAGE)));
 static u64 pte_pa(u64 e) { return (e>>10)<<12; }
+static void leaf_put(u64 e) { u64 pa=pte_pa(e); if(pa!=(u64)demand_zero) page_put(pa); }
 static u64 pte(u64 pa,u64 flags) { return (pa>>12)<<10 | flags; }
 static u64 *pt_slot(u64 root,u64 va,int level,int create) {
     u64 *tab=(u64 *)root,*new_link=NIL;
@@ -1967,7 +1996,7 @@ static void drop_tree(u64 pa,int level) {
     for(unsigned i=0;i<512;++i) if(t[i]&V_V) {
         if(!level) {
             if(!(t[i]&V_U) || !(t[i]&V_LEAF)) panic("bad private leaf");
-            page_put(pte_pa(t[i]));
+            leaf_put(t[i]);
         } else {
             if(t[i]&V_LEAF) panic("superpage in private tree");
             drop_tree(pte_pa(t[i]),level-1);
@@ -1992,6 +2021,16 @@ static u64 map_zero(u64 root,u64 va,u64 flags) {
     if(!map_taken(root,va,pa,flags)) { page_put(pa); return 0; }
     return pa;
 }
+static int map_private_zero(u64 root,u64 base,u64 limit,u64 flags,u64 perm) {
+    if(perm==V_W || (flags&V_X)) return map_zero(root,base,flags)?0:-E_NOMEM;
+    u64 *s=pt_slot(root,base,0,1); if(!s) return -E_NOMEM;
+    u64 leaf=pte((u64)demand_zero,V_V|V_U|V_A|V_R|((flags&V_W)?V_COW:0));
+    /* Stay inside this VMA and leaf table; never replace an existing
+     * private page. No speculative data frames are needed. */
+    u32 n=(u32)smaller(16,smaller((UP(limit)-base)/PAGE,512-(base/PAGE%512)));
+    for(u32 i=0;i<n;++i) if(!s[i]) s[i]=leaf;
+    return 0;
+}
 static u64 clone_cow(u64 src,int *changed) {
     *changed=0;
     u64 dst=user_root(); if(!dst) return 0;
@@ -2010,7 +2049,8 @@ static u64 clone_cow(u64 src,int *changed) {
         for(u32 j=0;j<512;++j) if(tab[j]&V_V) {
             u64 e=tab[j];
             if((e&(V_W|V_SHARED))==V_W) { e=tab[j]=(e&~V_W)|V_COW; *changed=1; }
-            page_get(pte_pa(e)); copy[j]=e;
+            if(pte_pa(e)!=(u64)demand_zero) page_get(pte_pa(e));
+            copy[j]=e;
         }
     }
     return dst;
@@ -2149,7 +2189,7 @@ static int load_image_page(u64 root,ExecView *v,const LoadRange *r,u64 base,u64 
     u64 flags=(r->flags&M_READ?V_R:0)|(r->flags&M_WRITE?V_W:0)|(r->flags&MAP_EXEC?V_X:0);
     if(!(flags&perm)) return -E_FAULT;
     u64 from=larger(base,r->first_byte),end=smaller(base+PAGE,r->file_end);
-    if(end<=from) return map_zero(root,base,flags)?0:-E_NOMEM;
+    if(end<=from) return map_private_zero(root,base,base+PAGE,flags,perm);
     u32 begin=(u32)(from-base),n=(u32)(end-from); u64 off=r->offset+(from-r->lo),pa;
     if(perm==V_W) {
         pa=n==PAGE?page_alloc_raw():page_alloc(); if(pa) view_read(v,off,(void *)(pa+begin),n);
@@ -2306,8 +2346,10 @@ static void region_drop(Task *p) {
 static int region_fault(Task *p,Region *r,u64 base,u64 perm) {
     if(perm==V_X || (perm==V_W && !(r->flags&M_WRITE))) return -E_FAULT;
     u64 flags=V_R,pa;
-    if(!r->obj) return map_zero(p->root,base,flags|(r->flags&M_WRITE?V_W:0))?0:-E_NOMEM;
+    if(!r->obj) return map_private_zero(p->root,base,r->hi,flags|(r->flags&M_WRITE?V_W:0),perm);
     u64 offset=r->offset+(base-r->lo);
+    if(perm==V_R && !(r->flags&M_SHARED) && !r->obj->image && !object_resident(r->obj,offset))
+        return map_private_zero(p->root,base,base+PAGE,flags|(r->flags&M_WRITE?V_W:0),perm);
     if(perm==V_W && !(r->flags&M_SHARED)) {
         pa=object_copy_page(r->obj,offset); if(!pa) return -E_NOMEM;
         if(!map_taken(p->root,base,pa,V_R|V_W)) { page_put(pa); return -E_NOMEM; }
@@ -2334,7 +2376,8 @@ static int resolve(Task *p,u64 va,u64 perm,u64 *out) {
         else {
             if(perm==V_X || !((va>=p->heap_base && va<p->brk) || (va>=STACK_LOW && va<STACK_TOP)))
                 return -E_FAULT;
-            if(!map_zero(p->root,base,V_R|V_W)) return -E_NOMEM;
+            int e=map_private_zero(p->root,base,va>=STACK_LOW?STACK_TOP:p->brk,V_R|V_W,perm);
+            if(e<0) return e;
         }
         vm_changed(p); ++lazy_count; record(EV_PAGE,p->pid,base);
         s=pt_slot(p->root,base,0,0);
@@ -2342,7 +2385,9 @@ static int resolve(Task *p,u64 va,u64 perm,u64 *out) {
     if(!(*s&V_U) || !(*s&V_LEAF)) return -E_FAULT;
     if(perm==V_W && (*s&V_COW)) {
         u64 old=pte_pa(*s),fresh=old;
-        if(*page_refs(old)>1) {
+        if(old==(u64)demand_zero) {
+            fresh=page_alloc(); if(!fresh) return -E_NOMEM;
+        } else if(*page_refs(old)>1) {
             fresh=page_alloc_raw(); if(!fresh) return -E_NOMEM;
             memcpy((void *)fresh,(void *)old,PAGE); page_put(old);
         }
@@ -2404,7 +2449,7 @@ static int unmap_private(u64 root,u64 first,u64 limit) {
         if(mid[i]&V_V) {
             u64 *tab=(u64 *)pte_pa(mid[i]);
             u32 lo=(first>>12)&511,hi=lo+(u32)((next-first)>>12);
-            for(u32 j=lo;j<hi;++j) if(tab[j]&V_V) { page_put(pte_pa(tab[j])); tab[j]=0; changed=1; }
+            for(u32 j=lo;j<hi;++j) if(tab[j]&V_V) { leaf_put(tab[j]); tab[j]=0; changed=1; }
             if(hi-lo==512 || empty_table(tab)) { mid[i]=0; page_put((u64)tab); changed=1; }
         }
         first=next;
@@ -2477,7 +2522,7 @@ static i64 region_edit(Task *p,u64 start,u64 len,u64 flags,int remove) {
         u64 at=start,*s; u32 count;
         while((s=next_slots(p->root,&at,end,&count))) for(u32 j=0;j<count;++j) if(s[j]&V_V) {
             u64 e=s[j]&~(V_W|V_COW);
-            if(flags&M_WRITE) e|=((e&V_SHARED) || *page_refs(pte_pa(e))==1)?V_W:V_COW;
+            if(flags&M_WRITE) e|=((e&V_SHARED) || (pte_pa(e)!=(u64)demand_zero && *page_refs(pte_pa(e))==1))?V_W:V_COW;
             if(s[j]!=e) { s[j]=e; changed=1; }
         }
     }
@@ -2516,6 +2561,12 @@ static u32 alarm_n;
 _Static_assert(TASK_COUNT<=64,"task masks must cover every slot");
 static u64 waiters[W_SCRUB+1],poll_pending,killed_tasks;
 static u64 task_bit(Task *p) { return BIT((usize)(p-tasks)); }
+static u64 sched_members;
+static void task_state(Task *p,u32 state) {
+    if(state==T_READY || state==T_RUNNING) sched_members|=task_bit(p);
+    else sched_members&=~task_bit(p);
+    p->state=state;
+}
 static void leave_wait(Task *p) {
     if(p->wait_kind!=W_NONE) {
         u64 bit=task_bit(p);
@@ -2525,7 +2576,7 @@ static void leave_wait(Task *p) {
     p->wait_kind=W_NONE; p->wait_key=0; p->channel=NIL;
 }
 static void enter_wait(Task *p,u32 kind,u64 key,void *channel) {
-    p->wait_kind=kind; p->wait_key=key; p->channel=channel; p->state=T_WAITING;
+    p->wait_kind=kind; p->wait_key=key; p->channel=channel; task_state(p,T_WAITING);
     waiters[kind]|=task_bit(p);
 }
 static void alarm_place(u32 slot,Task *p) {
@@ -2559,7 +2610,7 @@ static void alarm_at(Task *p,u64 at) {
 static void ready(Task *p) {
     disarm(p); leave_wait(p);
     u64 bonus=ms_ticks(2),bottom=vr_floor>bonus?vr_floor-bonus:0;
-    p->vr=larger(p->vr,bottom); p->state=T_READY;
+    p->vr=larger(p->vr,bottom); task_state(p,T_READY);
 }
 static i64 block_again(Task *p,void *channel) {
     enter_wait(p,W_REPLAY,0,channel); p->f.pc-=4; return KEEP_FRAME;
@@ -2793,10 +2844,12 @@ static int watch_next(Watch *w,FsEvent *out) {
 typedef struct {
     const u8 *image;
     u64 len,indirect,content;
-    u32 kind,linked,opens,npages;
+    u32 kind,linked,opens,npages,hash;
+    u16 next_name;
     char path[PATH_CAP];
 } Inode;
 static Inode nodes[192];
+static u16 name_buckets[256]; /* inode index + 1; enumeration still uses slot order */
 static u64 content_serial;
 static void new_content(Inode *n) {
     if(!++content_serial) panic("file content identity exhausted");
@@ -2823,14 +2876,29 @@ static int vault_fits(u32 nf,u32 np) {
     return bank_fits(vault.bank,nf,np);
 }
 static Inode *node_find(const char *path) {
-    for(u32 i=0;i<COUNT(nodes);++i)
-        if(nodes[i].linked && same(nodes[i].path,path)) return &nodes[i];
+    u32 h=path_hash(path);
+    for(u16 id=name_buckets[h%COUNT(name_buckets)];id;) {
+        Inode *n=&nodes[id-1]; if(n->hash==h && same(n->path,path)) return n;
+        id=n->next_name;
+    }
     return NIL;
+}
+static void name_insert(Inode *n) {
+    n->hash=path_hash(n->path); u16 *head=&name_buckets[n->hash%COUNT(name_buckets)];
+    n->next_name=*head; *head=(u16)(1+(n-nodes)); n->linked=1;
+}
+static void name_remove(Inode *n) {
+    u16 id=(u16)(1+(n-nodes)),*at=&name_buckets[n->hash%COUNT(name_buckets)];
+    while(*at!=id) {
+        if(!*at) panic("missing inode name");
+        at=&nodes[*at-1].next_name;
+    }
+    *at=n->next_name; n->next_name=0; n->linked=0;
 }
 static Inode *node_new(const char *path,int kind) {
     for(u32 i=0;i<COUNT(nodes);++i) if(!nodes[i].kind) {
-        Inode *n=&nodes[i]; memset(n,0,sizeof(*n)); n->kind=(u32)kind; n->linked=1;
-        new_content(n); strput(n->path,sizeof(n->path),path); return n;
+        Inode *n=&nodes[i]; memset(n,0,sizeof(*n)); n->kind=(u32)kind;
+        new_content(n); strput(n->path,sizeof(n->path),path); name_insert(n); return n;
     }
     return NIL;
 }
@@ -2894,7 +2962,7 @@ static void collect_node(Inode *n) {
 }
 static void unlink_node(Inode *n) {
     if(n->kind==N_VAULT) { --vault.live_files; vault.live_pages-=n->npages; vault_changed(); }
-    n->linked=0; collect_node(n);
+    name_remove(n); collect_node(n);
 }
 static usize node_read(Inode *n,u64 off,void *dst,usize len) {
     if(off>=n->len) return 0;
@@ -2988,7 +3056,9 @@ static void fs_boot(void) {
     sh->image=__init_begin; sh->len=(u64)__init_end-(u64)__init_begin;
     if(hw.rd_hi && !mount_tar((const u8 *)hw.rd_lo,hw.rd_hi-hw.rd_lo)) {
         /* Boot is still usable, but never expose a partially validated archive. */
-        for(u32 i=1;i<COUNT(nodes);++i) memset(&nodes[i],0,sizeof(nodes[i]));
+        for(u32 i=1;i<COUNT(nodes);++i) if(nodes[i].linked) {
+            name_remove(&nodes[i]); memset(&nodes[i],0,sizeof(nodes[i]));
+        }
         kputs("cairn: invalid or oversized ustar archive; not mounted\n");
     }
 }
@@ -3012,7 +3082,7 @@ static int read_seal(u32 b,Seal *out) {
 }
 static void discard_recovery(void) {
     for(u32 i=0;i<COUNT(nodes);++i) if(nodes[i].kind==N_VAULT) {
-        truncate_node(&nodes[i]); memset(&nodes[i],0,sizeof(nodes[i]));
+        truncate_node(&nodes[i]); name_remove(&nodes[i]); memset(&nodes[i],0,sizeof(nodes[i]));
     }
     vault.live_files=vault.live_pages=0;
 }
@@ -3735,7 +3805,7 @@ static i64 regular_io(Task *p,File *f,u64 va,u64 len,int write,u64 *position) {
     return (i64)done;
 }
 static i64 pipe_io(Task *p,File *f,u64 va,u64 len,int write) {
-    Pipe *q=f->pipe; usize cap=sizeof(q->data),n=smaller(len,IO_CHUNK),at=q->head;
+    Pipe *q=f->pipe; usize cap=sizeof(q->data),n=smaller(len,cap),at=q->head;
     if(write) {
         if(!q->readers) return -E_PIPE;
         usize room=cap-q->used;
@@ -3988,7 +4058,7 @@ static Task *task_new(void) {
                 used=tasks[j].state!=T_UNUSED && (tasks[j].pid==pid || tasks[j].group==pid);
             if(!used) break;
         }
-        memset(p,0,sizeof(*p)); p->pid=pid; p->group=pid; p->state=T_READY;
+        memset(p,0,sizeof(*p)); p->pid=pid; p->group=pid; task_state(p,T_READY);
         p->weight=1024; p->affinity=hw.harts; p->vr=vr_floor; p->last_hart=(u32)local()->id;
         return p;
     }
@@ -4004,7 +4074,7 @@ static i64 fork_task(Task *parent,i64 group) {
     }
     Task *c=task_new(); if(!c) return -E_AGAIN;
     int changed; c->root=clone_cow(parent->root,&changed);
-    if(!c->root) { c->state=T_UNUSED; return -E_NOMEM; }
+    if(!c->root) { task_state(c,T_UNUSED); return -E_NOMEM; }
     if(changed) vm_changed(parent);
     new_space(c);
     c->executable=parent->executable; ++c->executable->refs;
@@ -4027,7 +4097,7 @@ static void finish(Task *p,i32 status) {
     for(u32 i=0;i<FD_COUNT;++i) if(p->fds[i]) fd_close(p,i);
     region_drop(p); memset(&p->rt,0,sizeof(p->rt));
     user_drop(p->root); p->root=0; view_put(p->executable); p->executable=NIL;
-    p->state=T_ZOMBIE;
+    task_state(p,T_ZOMBIE);
     p->killed=0; p->exit_code=status; retired_ticks+=p->cpu_ticks;
     Task *init=by_pid(1);
     for(u32 i=0;i<TASK_COUNT;++i) if(tasks[i].state!=T_UNUSED && tasks[i].parent==p->pid) {
@@ -4234,7 +4304,7 @@ static i64 publish_moves(MoveStep *m,u32 n,int replace) {
     for(u32 i=0;i<n;++i) {
         Inode *f=m[i].node; if(same(f->path,m[i].dest)) continue;
         fs_change(FS_RENAME,f->path,m[i].dest,0,f->len);
-        strput(f->path,sizeof(f->path),m[i].dest); changed=1;
+        name_remove(f); strput(f->path,sizeof(f->path),m[i].dest); name_insert(f); changed=1;
     }
     if(changed && m[0].node->kind==N_VAULT) vault_changed();
     return 0;
@@ -4338,7 +4408,7 @@ static i64 system_call(Task *p) {
     case S_GETPID: return p->pid;
     case S_SLEEP:
         if(a>86400000) return -E_INVAL;
-        if(a) { alarm_at(p,ticks()+ms_ticks(a)); p->state=T_SLEEPING; }
+        if(a) { alarm_at(p,ticks()+ms_ticks(a)); task_state(p,T_SLEEPING); }
         return 0;
     case S_YIELD: if(p->rt.period) p->rt.left=0; else p->vr+=ms_ticks(1); return 0;
     case S_CLOCK: return (i64)to_us(ticks()-boot_tick);
@@ -4476,6 +4546,7 @@ static void local_irqs(void) {
     CSR_W(sie,BIT(5)|(ipi_ok?BIT(1):0)|((claim_addr && local()->id==boot_hart)?BIT(9):0));
 }
 static u64 weighted_ticks(u64 elapsed,u32 weight) {
+    if(weight==1024) return elapsed;
     return (elapsed/weight)*1024+(elapsed%weight)*1024/weight;
 }
 static void account(Cpu *c,Task *p,u64 stop) {
@@ -4500,14 +4571,15 @@ static void maintenance(Cpu *c,u64 now) {
     for(u64 m=killed_tasks;m;m&=m-1) {
         Task *p=&tasks[firstbit(m)]; if(p->state!=T_RUNNING) finish(p,p->killed);
     }
-    service_waits(ticks());
+    if(poll_pending || alarm_n) service_waits(ticks());
 }
 static Task *choose(Cpu *c,u64 now,u64 *slice,u64 *deadline,u64 *runnable) {
     pool_refresh(c,now);
     Task *best=NIL,*earliest=NIL; u64 minimum=TIME_FOREVER,weight=0,mask=BIT(c->id);
-    for(u32 i=0;i<TASK_COUNT;++i) {
-        Task *p=&tasks[i];
-        if(p->state!=T_READY && p->state!=T_RUNNING) continue;
+    /* READY <-> RUNNING stays in this mask. Include running tasks for
+     * virtual-time and affinity accounting; preserve slot-order ties. */
+    for(u64 m=sched_members;m;m&=m-1) {
+        u32 i=firstbit(m); Task *p=&tasks[i];
         if(p->state==T_READY) *runnable|=BIT(i);
         if(p->rt.period) {
             if(p->state==T_READY && p->rt.hart==c->id) {

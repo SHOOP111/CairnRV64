@@ -24,7 +24,7 @@ class Guest:
                 "-smp", str(harts), "-display", "none", "-monitor", "none",
                 "-serial", "stdio", "-bios", "default", "-kernel", str(kernel)]
         if icount:
-            args += ["-icount", "shift=3,sleep=off"]
+            args += ["-icount", "shift=3,sleep=on"]
         if qmp:
             args += ["-qmp", f"unix:{qmp},server=on,wait=off"]
         if disk:

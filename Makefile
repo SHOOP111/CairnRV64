@@ -8,7 +8,7 @@ RVLINK := -nostdlib -static -no-pie -Wl,--build-id=none
 
 .PHONY: all
 .DELETE_ON_ERROR:
-all: build/cairn.elf build/mkvol
+all: build/cairn.elf build/mkvol build/vaultctl
 
 build:
 	mkdir -p $@
@@ -27,6 +27,9 @@ build/cairn.elf: cairn.c build/init.elf build/kernel.ld
 
 build/mkvol: cairn.c | build
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DCAIRN_MKVOL $< -o $@
+
+build/vaultctl: cairn.c | build
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DCAIRN_VAULTCTL $< -o $@
 
 build/sdk/storage-check: tests/storage.c cairn.c build/user.ld
 	mkdir -p build/sdk

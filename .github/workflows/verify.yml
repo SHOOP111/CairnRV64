@@ -30,7 +30,7 @@ jobs:
           path: build/logs/
           if-no-files-found: ignore
       - name: Package the verified kernel and tools
-        run: tar -C build -czf build/cairn-rv64.tar.gz cairn.elf init.elf user.ld mkvol
+        run: tar -C build -czf build/cairn-rv64.tar.gz cairn.elf init.elf user.ld mkvol vaultctl
       - uses: actions/upload-artifact@v4
         with:
           name: cairn-rv64

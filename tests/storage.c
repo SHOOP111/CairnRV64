@@ -77,8 +77,20 @@ static int notifications(void) {
     cairn_close(w); cairn_close(fd); return 0;
 }
 
+static int commit_notice(void) {
+    VolumeInfo before,after;
+    CHECK(!cairn_volume(&before) && before.changes>before.durable);
+    int w=cairn_watch("/vault",FS_COMMIT,O_NONBLOCK); CHECK(w>=0);
+    CHECK(cairn_sync()==0 && !cairn_volume(&after));
+    FsEvent e; CHECK(cairn_read(w,&e,sizeof(e))==(i64)sizeof(e));
+    CHECK(e.kind==FS_COMMIT && e.offset==after.generation && e.offset==before.generation+1);
+    CHECK(e.length==after.durable && e.length==before.changes);
+    cairn_close(w); return 0;
+}
+
 int cairn_main(int argc,char **argv) {
-    (void)argc; (void)argv; CairnAbi abi;
+    if(argc==2 && !memcmp(argv[1],"commit",sizeof("commit"))) return commit_notice();
+    CairnAbi abi;
     CHECK(cairn_abi(&abi)==sizeof(abi) && abi.major==2 && abi.minor>=1);
     CHECK((abi.features&(ABI_FILE_RANGES|ABI_WATCH))==(ABI_FILE_RANGES|ABI_WATCH));
     if(sparse_files() || notifications()) return 1;

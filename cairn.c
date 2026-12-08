@@ -118,7 +118,13 @@ SECTIONS {
 }
 #else
 
-#ifdef CAIRN_MKVOL
+#if defined(CAIRN_MKVOL) || defined(CAIRN_VAULTCTL)
+#define CAIRN_HOST
+#if defined(CAIRN_VAULTCTL) && !defined(_WIN32)
+#define _POSIX_C_SOURCE 200809L
+#define _FILE_OFFSET_BITS 64
+#endif
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -143,6 +149,7 @@ typedef __SIZE_TYPE__ usize;
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 #define NORETURN __attribute__((noreturn))
 #define PAGE 4096UL
+#define OBJECT_BYTES (512UL*PAGE)
 #define PATH_CAP 160
 #define ARG_CAP 96
 #define ARG_COUNT 16
@@ -233,7 +240,7 @@ typedef struct {
         fp_loads,fp_saves,fp_enabled;
 } HartInfo;
 
-#ifndef CAIRN_MKVOL
+#ifndef CAIRN_HOST
 _Static_assert(sizeof(usize)==8 && sizeof(void *)==8 && sizeof(u64)==8,"RV64 LP64 ABI required");
 _Static_assert(sizeof(PollItem)==8 && sizeof(MapRequest)==40 && sizeof(Message)==220,"native IPC/VM layout");
 _Static_assert(sizeof(Event)==32 && sizeof(CairnAbi)==56,"native inspection layout");
@@ -303,7 +310,7 @@ static inline i64 cairn_call4(u64 nr,u64 x,u64 y,u64 z,u64 w) {
     "call " #fn "\nli a7,10\necall\n1: j 1b\n.popsection\n")
 _Static_assert(S_EXIT==10,"entry ABI");
 #endif
-#if !defined(CAIRN_MKVOL) && (!defined(CAIRN_NATIVE) || defined(CAIRN_NATIVE_ENTRY))
+#if !defined(CAIRN_HOST) && (!defined(CAIRN_NATIVE) || defined(CAIRN_NATIVE_ENTRY))
 typedef usize MemWord __attribute__((__may_alias__));
 #define WORD_MASK (sizeof(MemWord)-1)
 void *memset(void *dst, int c, usize n) {
@@ -415,7 +422,8 @@ static inline void cairn_mutex_unlock(CairnMutex *m) {
 }
 #else /* implementation, not an SDK include */
 #ifndef CAIRN_MKVOL
-static usize slen(const char *s) { usize n=0; while (s[n]) ++n; return n; }
+static inline usize slen(const char *s) { usize n=0; while (s[n]) ++n; return n; }
+static inline usize nlen(const char *s,usize n) { usize i=0; while(i<n && s[i]) ++i; return i; }
 static int same(const char *a, const char *b) {
     while (*a && *a == *b) { ++a; ++b; } return *a == *b;
 }
@@ -423,13 +431,13 @@ static int prefix(const char *s, const char *p) {
     while (*p) if (*s++ != *p++) return 0;
     return 1;
 }
-static void strput(char *d, usize cap, const char *s) {
+static inline void strput(char *d, usize cap, const char *s) {
     if (!cap) return;
     while (--cap && *s) *d++ = *s++;
     *d = 0;
 }
 static u64 smaller(u64 a, u64 b) { return a<b?a:b; }
-static u64 larger(u64 a, u64 b) { return a>b?a:b; }
+static inline u64 larger(u64 a, u64 b) { return a>b?a:b; }
 
 static int canonical(const char *s,char out[PATH_CAP]) {
     usize n=0;
@@ -468,8 +476,10 @@ static u32 get32(const u8 *p) {
 #ifndef CAIRN_MKVOL
 static u64 get64(const u8 *p) { return (u64)get32(p)|((u64)get32(p+4)<<32); }
 #endif
+#ifndef CAIRN_VAULTCTL
 static void put32(u8 *p,u32 v) { for(unsigned i=0;i<4;++i) p[i]=(u8)(v>>(8*i)); }
 static void put64(u8 *p,u64 v) { put32(p,(u32)v); put32(p+4,(u32)(v>>32)); }
+#endif
 static u32 crc_table[4][256];
 static void crc_init(void) {
     for(u32 i=0;i<256;++i) {
@@ -490,16 +500,54 @@ static u32 crc32c(const void *buf,usize n) {
     while(n--) v=crc_table[0][(v^*p++)&255]^(v>>8);
     return ~v;
 }
-static void finish_sector(u8 *s) { put32(s+(PAGE-4),crc32c(s,PAGE-4)); }
 #ifndef CAIRN_MKVOL
 static int wire_ok(const u8 *s,const char *magic) {
     return !memcmp(s,magic,8) && get32(s+8)==2 && get32(s+(PAGE-4))==crc32c(s,PAGE-4);
 }
+static u32 index_bytes(u32 nf,u32 np) { return nf*NAME_REC+np*PAGE_REC; }
+static u64 index_blocks(u32 nf,u32 np) { return (index_bytes(nf,np)+PAGE-1)/PAGE; }
+static int bank_fits(u64 bank,u32 nf,u32 np) {
+    return nf<=VOL_FILES && np<=VOL_PAGES && 1+index_blocks(nf,np)+np<=bank;
+}
+static int volume_label(const u8 *s,u64 capacity,u64 *blocks,u64 *bank) {
+    if(!wire_ok(s,"CRNVOL02") || get32(s+12)!=PAGE) return 0;
+    *blocks=get64(s+16); *bank=get64(s+24);
+    return *blocks>=3 && *blocks<=capacity && *bank==(*blocks-1)/2;
+}
+static Seal decode_seal(const u8 *s,u64 bank) {
+    Seal bad={0}; if(!wire_ok(s,"CRNSEAL2")) return bad;
+    Seal v={get64(s+16),get32(s+24),get32(s+28),get32(s+32)};
+    return v.gen && bank_fits(bank,v.nf,v.np)?v:bad;
+}
+/* Same structural validation for offline recovery, boot, and live scrub.
+ * Only a geometry-checked seal may supply counts to this decoder. */
+static int valid_manifest(const u8 *manifest,Seal s) {
+    if(crc32c(manifest,index_bytes(s.nf,s.np))!=s.crc) return 0;
+    u32 cursor=0; const u8 *pages=manifest+s.nf*NAME_REC;
+    for(u32 i=0;i<s.nf;++i) {
+        const u8 *f=manifest+i*NAME_REC; char path[PATH_CAP];
+        u64 len=get64(f+PATH_CAP); u32 nr=get32(f+PATH_CAP+12);
+        if(nlen((const char *)f,PATH_CAP)==PATH_CAP || canonical((const char *)f,path)<0 ||
+           !same(path,(const char *)f) || !prefix(path,"/vault/") || len>OBJECT_BYTES ||
+           get32(f+PATH_CAP+8)!=cursor || nr>s.np-cursor || nr>(len+PAGE-1)/PAGE) return 0;
+        for(u32 j=0;j<i;++j) if(same(path,(const char *)manifest+j*NAME_REC)) return 0;
+        u32 previous=0;
+        for(u32 j=0;j<nr;++j,++cursor) {
+            u32 index=get32(pages+cursor*PAGE_REC);
+            if(index>=(len+PAGE-1)/PAGE || (j && index<=previous)) return 0;
+            previous=index;
+        }
+    }
+    return cursor==s.np;
+}
 #endif
+#ifndef CAIRN_VAULTCTL
+static void finish_sector(u8 *s) { put32(s+(PAGE-4),crc32c(s,PAGE-4)); }
 static void make_seal(u8 *s,Seal v) {
     memset(s,0,PAGE); memcpy(s,"CRNSEAL2",8); put32(s+8,2); put64(s+16,v.gen);
     put32(s+24,v.nf); put32(s+28,v.np); put32(s+32,v.crc); finish_sector(s);
 }
+#endif
 #endif
 
 #if defined(CAIRN_MKVOL)
@@ -523,6 +571,158 @@ int main(int argc,char **argv) {
     if(fclose(f)!=0) ok=0;
     if(!ok) { fputs("incomplete new image; do not attach it\n",stderr); return 1; }
     printf("created %lu MiB, two banks, generation 1\n",mib); return 0;
+}
+#elif defined(CAIRN_VAULTCTL)
+/* Offline reader for detached images. The image is never opened writable.
+ * A valid seal is not proof of a valid bank: check the manifest and every
+ * referenced page before listing, comparing or exporting a generation. */
+#ifdef _WIN32
+#define host_seek _fseeki64
+#define host_tell _ftelli64
+#else
+#define host_seek fseeko
+#define host_tell ftello
+#endif
+typedef struct {
+    Seal seal;
+    u64 start,data,bad;
+    const char *problem;
+    u8 index[INDEX_ROOM];
+} HostBank;
+static HostBank banks[2];
+static int host_read(FILE *in,u64 block,u8 *buf) {
+    return block<=(u64)INT64_MAX/PAGE && !host_seek(in,(i64)(block*PAGE),SEEK_SET) &&
+           fread(buf,1,PAGE,in)==PAGE;
+}
+static void bank_open(FILE *in,HostBank *b,u64 start,u64 capacity) {
+    u8 page[PAGE]; b->bad=b->start=start;
+    if(!host_read(in,start,page)) { b->problem="seal read failed"; return; }
+    b->seal=decode_seal(page,capacity);
+    if(!b->seal.gen) {
+        u32 i=0; while(i<PAGE && !page[i]) ++i;
+        b->problem=i==PAGE?"unsealed":"invalid seal"; return;
+    }
+    u64 n=index_blocks(b->seal.nf,b->seal.np); b->data=start+1+n;
+    for(u64 j=0;j<n;++j) if(!host_read(in,start+1+j,b->index+j*PAGE)) {
+        b->problem="manifest read failed"; b->bad=start+1+j; return;
+    }
+    if(!valid_manifest(b->index,b->seal)) { b->problem="invalid manifest"; b->bad=start+1; }
+}
+static const u8 *file_rec(const HostBank *b,u32 i) { return b->index+i*NAME_REC; }
+static const u8 *page_rec(const HostBank *b,u32 i) { return b->index+b->seal.nf*NAME_REC+i*PAGE_REC; }
+static const u8 *find_rec(const HostBank *b,const char *path) {
+    for(u32 i=0;i<b->seal.nf;++i)
+        if(same((const char *)file_rec(b,i),path)) return file_rec(b,i);
+    return NIL;
+}
+static int read_payload(FILE *in,HostBank *b,u32 i,u8 *page) {
+    if(!host_read(in,b->data+i,page)) b->problem="payload read failed";
+    else if(crc32c(page,PAGE)!=get32(page_rec(b,i)+4)) b->problem="payload checksum mismatch";
+    else return 1;
+    b->bad=b->data+i; return 0;
+}
+static int verify_bank(FILE *in,HostBank *b) {
+    if(b->problem) return 0;
+    u8 page[PAGE];
+    for(u32 i=0;i<b->seal.np;++i) if(!read_payload(in,b,i,page)) return 0;
+    return 1;
+}
+static void bank_report(FILE *out,const HostBank *b) {
+    fprintf(out,"bank %u  generation %" PRIu64 "  ",(unsigned)(b-banks),b->seal.gen);
+    if(b->problem) fprintf(out,"%s at block %" PRIu64 "\n",b->problem,b->bad);
+    else fprintf(out,"verified  %" PRIu32 " files  %" PRIu32 " data pages\n",b->seal.nf,b->seal.np);
+}
+static HostBank *select_generation(FILE *in,const char *arg) {
+    u64 gen=0;
+    if(arg) {
+        for(const char *p=arg;*p;++p) {
+            u32 d=(u8)*p-'0'; if(d>9 || gen>(UINT64_MAX-d)/10) { gen=0; break; }
+            gen=gen*10+d;
+        }
+    } else gen=larger(banks[0].seal.gen,banks[1].seal.gen);
+    HostBank *b=NIL;
+    for(u32 i=0;gen && i<2;++i) if(banks[i].seal.gen==gen) {
+        if(b) { fputs("ambiguous generation: both banks claim it\n",stderr); return NIL; }
+        b=&banks[i];
+    }
+    if(!b) fputs("generation not found; inspect the image to see both banks\n",stderr);
+    else if(!verify_bank(in,b)) { bank_report(stderr,b); return NIL; }
+    return b;
+}
+static int extract_file(FILE *in,HostBank *b,const char *name,const char *dest) {
+    const u8 *f=find_rec(b,name);
+    if(!f) { fprintf(stderr,"no such file in generation: %s\n",name); return 1; }
+    FILE *out=fopen(dest,"wbx"); if(!out) { perror("cannot exclusively create output"); return 1; }
+    u64 len=get64(f+PATH_CAP),written=0;
+    u32 first=get32(f+PATH_CAP+8),n=get32(f+PATH_CAP+12); int ok=1; u8 page[PAGE];
+    for(u32 j=0;j<n && ok;++j) {
+        u32 i=first+j; u64 off=(u64)get32(page_rec(b,i))*PAGE,k=smaller(PAGE,len-off);
+        if(!read_payload(in,b,i,page)) { bank_report(stderr,b); ok=0; break; }
+        ok=!host_seek(out,(i64)off,SEEK_SET) && fwrite(page,1,(usize)k,out)==k;
+        written=off+k;
+    }
+    if(ok && written<len) ok=!host_seek(out,(i64)(len-1),SEEK_SET) && fputc(0,out)!=EOF;
+    if(fclose(out)) ok=0;
+    if(!ok) { fputs("incomplete export\n",stderr); (void)remove(dest); }
+    return !ok;
+}
+static void diff_banks(const HostBank *a,const HostBank *b) {
+    for(u32 i=0;i<a->seal.nf;++i) {
+        const u8 *x=file_rec(a,i),*y=find_rec(b,(const char *)x);
+        if(!y) { printf("D\t%s\n",(const char *)x); continue; }
+        u32 n=get32(x+PATH_CAP+12);
+        if(get64(x+PATH_CAP)!=get64(y+PATH_CAP) || n!=get32(y+PATH_CAP+12) ||
+           memcmp(page_rec(a,get32(x+PATH_CAP+8)),page_rec(b,get32(y+PATH_CAP+8)),n*PAGE_REC))
+            printf("M\t%s\n",(const char *)x);
+    }
+    for(u32 i=0;i<b->seal.nf;++i) {
+        const char *name=(const char *)file_rec(b,i);
+        if(!find_rec(a,name)) printf("A\t%s\n",name);
+    }
+}
+static int host_command(FILE *in,int argc,char **argv) {
+    u8 label[PAGE]; u64 blocks,bank;
+    if(host_seek(in,0,SEEK_END)) { perror("image is not seekable"); return 1; }
+    i64 bytes=host_tell(in);
+    if(bytes<0 || !host_read(in,0,label) || !volume_label(label,(u64)bytes/PAGE,&blocks,&bank)) {
+        fputs("not a complete Cairn v2 volume\n",stderr); return 1;
+    }
+    bank_open(in,&banks[0],1,bank); bank_open(in,&banks[1],1+bank,bank);
+    const char *op=argv[1];
+    if(same(op,"inspect")) {
+        printf("Cairn v2  %" PRIu64 " blocks  %" PRIu64 " blocks per bank\n",blocks,bank);
+        int good=0;
+        for(u32 i=0;i<2;++i) { good+=verify_bank(in,&banks[i]); bank_report(stdout,&banks[i]); }
+        return !good;
+    }
+    int diff=same(op,"diff"),extract=same(op,"extract");
+    const char *gen=diff?argv[3]:extract?(argc==6?argv[5]:NIL):(argc==4?argv[3]:NIL);
+    HostBank *b=select_generation(in,gen); if(!b) return 1;
+    if(diff) {
+        HostBank *to=select_generation(in,argv[4]); if(!to) return 1;
+        diff_banks(b,to);
+    } else if(extract) return extract_file(in,b,argv[3],argv[4]);
+    else if(same(op,"verify")) bank_report(stdout,b);
+    else for(u32 i=0;i<b->seal.nf;++i) {
+        const u8 *f=file_rec(b,i);
+        printf("%" PRIu64 "\t%" PRIu32 "\t%s\n",get64(f+PATH_CAP),get32(f+PATH_CAP+12),(const char *)f);
+    }
+    return 0;
+}
+int main(int argc,char **argv) {
+    if(argc<3 || !((same(argv[1],"inspect") && argc==3) ||
+       ((same(argv[1],"verify") || same(argv[1],"ls")) && (argc==3 || argc==4)) ||
+       (same(argv[1],"diff") && argc==5) || (same(argv[1],"extract") && (argc==5 || argc==6)))) {
+        fputs("usage: vaultctl inspect IMAGE\n"
+              "       vaultctl verify|ls IMAGE [GENERATION]\n"
+              "       vaultctl diff IMAGE FROM_GENERATION TO_GENERATION\n"
+              "       vaultctl extract IMAGE /vault/NAME NEW-OUTPUT [GENERATION]\n",stderr);
+        return 2;
+    }
+    FILE *in=fopen(argv[2],"rb"); if(!in) { perror("cannot open image"); return 1; }
+    crc_init(); int rc=host_command(in,argc,argv);
+    if(fclose(in) || fflush(stdout) || ferror(stdout)) rc=1;
+    return rc;
 }
 #elif defined(CAIRN_USER)
 
@@ -1449,7 +1649,6 @@ static u32 be32(const u8 *p) {
     return (u32)p[0]<<24 | (u32)p[1]<<16 | (u32)p[2]<<8 | p[3];
 }
 static u64 be64(const u8 *p) { return (u64)be32(p)<<32 | be32(p+4); }
-static usize nlen(const char *s,usize n) { usize i=0; while(i<n && s[i]) ++i; return i; }
 static int fits(u64 off,u64 n,u64 size) { return off<=size && n<=size-off; }
 static int cells(const u8 *p,unsigned n,u64 *v) {
     if(n>2) return 0;
@@ -1790,7 +1989,6 @@ static u64 clone_cow(u64 src,int *changed) {
 typedef struct File File;
 #define MAP_BASE 0x28000000UL
 #define MAP_END  0x38000000UL
-#define OBJECT_BYTES (512UL*PAGE)
 _Static_assert(OBJECT_BYTES/PAGE==PAGE/sizeof(u64),"one page of object frame pointers");
 typedef struct {
     u64 id,len,table,origin;
@@ -2578,9 +2776,8 @@ static int vault_writable(void) {
      * could ever be made durable, even while that commit is in flight. */
     return vault.state==VOL_WRITABLE && !(vault.phase && vault.publishing.gen==~0UL);
 }
-static u32 index_bytes(u32 nf,u32 np) { return nf*NAME_REC+np*PAGE_REC; }
 static int vault_fits(u32 nf,u32 np) {
-    return nf<=VOL_FILES && np<=VOL_PAGES && 1+UP(index_bytes(nf,np))/PAGE+np<=vault.bank;
+    return bank_fits(vault.bank,nf,np);
 }
 static Inode *node_find(const char *path) {
     for(u32 i=0;i<COUNT(nodes);++i)
@@ -2765,34 +2962,10 @@ static struct {
     i32 error;
 } scrub;
 static u64 bank_start(u32 b) { return 1+(u64)b*vault.bank; }
-static Seal decode_seal(const u8 *s) {
-    Seal bad={0}; if(!wire_ok(s,"CRNSEAL2")) return bad;
-    Seal v={get64(s+16),get32(s+24),get32(s+28),get32(s+32)};
-    return v.gen && vault_fits(v.nf,v.np)?v:bad;
-}
 static int read_seal(u32 b,Seal *out) {
     int e=boot_read_block(bank_start(b),vault.sector);
-    if(!e) *out=decode_seal(vault.sector);
+    if(!e) *out=decode_seal(vault.sector,vault.bank);
     return e;
-}
-static int valid_manifest(Seal s) {
-    if(crc32c(vault.manifest,index_bytes(s.nf,s.np))!=s.crc) return 0;
-    u32 cursor=0; const u8 *pages=vault.manifest+s.nf*NAME_REC;
-    for(u32 i=0;i<s.nf;++i) {
-        const u8 *f=vault.manifest+i*NAME_REC; char path[PATH_CAP];
-        u64 len=get64(f+PATH_CAP); u32 nr=get32(f+PATH_CAP+12);
-        if(nlen((const char *)f,PATH_CAP)==PATH_CAP || canonical((const char *)f,path)<0 ||
-           !same(path,(const char *)f) || !prefix(path,"/vault/") || len>OBJECT_BYTES ||
-           get32(f+PATH_CAP+8)!=cursor || nr>s.np-cursor || nr>UP(len)/PAGE) return 0;
-        for(u32 j=0;j<i;++j) if(same(path,(char *)vault.manifest+j*NAME_REC)) return 0;
-        u32 previous=0;
-        for(u32 j=0;j<nr;++j,++cursor) {
-            u32 index=get32(pages+cursor*PAGE_REC);
-            if(index>=UP(len)/PAGE || (j && index<=previous)) return 0;
-            previous=index;
-        }
-    }
-    return cursor==s.np;
 }
 static void discard_recovery(void) {
     for(u32 i=0;i<COUNT(nodes);++i) if(nodes[i].kind==N_VAULT) {
@@ -2804,7 +2977,7 @@ static int load_bank(u32 bank,Seal seal) {
     u32 bytes=index_bytes(seal.nf,seal.np),blocks=(u32)(UP(bytes)/PAGE);
     u64 start=bank_start(bank)+1,payload=start+blocks;
     for(u32 j=0;j<blocks;++j) if(boot_read_block(start+j,vault.manifest+j*PAGE)<0) return -E_IO;
-    if(!valid_manifest(seal)) return BANK_INVALID;
+    if(!valid_manifest(vault.manifest,seal)) return BANK_INVALID;
     u32 slots=0,frames=seal.np;
     for(u32 i=0;i<COUNT(nodes);++i) slots+=nodes[i].kind==N_FREE;
     for(u32 i=0;i<seal.nf;++i) frames+=get32(vault.manifest+i*NAME_REC+PATH_CAP+12)!=0;
@@ -2840,9 +3013,7 @@ static void vault_mount(void) {
     vault.state=VOL_FOREIGN;
     if(memcmp(s,"CRNVOL02",8)) return;
     vault.state=VOL_DAMAGED; vault.error=-E_IO;
-    if(!wire_ok(s,"CRNVOL02") || get32(s+12)!=PAGE) return;
-    vault.blocks=get64(s+16); vault.bank=get64(s+24);
-    if(vault.blocks<3 || vault.blocks>disk.blocks || vault.bank!=(vault.blocks-1)/2) return;
+    if(!volume_label(s,disk.blocks,&vault.blocks,&vault.bank)) return;
     Seal h[2]={0}; int uncertain=0;
     for(u32 b=0;b<2;++b) {
         int e=read_seal(b,&h[b]); if(e<0) uncertain=e;
@@ -2999,7 +3170,7 @@ static i64 scrub_call(Task *p) {
 static int scrub_check(u32 index,const u8 *page) {
     if(scrub.phase==SC_SEAL) {
         /* A self-consistent bank is not necessarily the one we committed. */
-        Seal read=decode_seal(page),expected=scrub.seal;
+        Seal read=decode_seal(page,vault.bank),expected=scrub.seal;
         if(read.gen!=expected.gen || read.nf!=expected.nf || read.np!=expected.np ||
            read.crc!=expected.crc) return -E_IO;
         scrub.indices=(u32)(UP(index_bytes(scrub.seal.nf,scrub.seal.np))/PAGE);
@@ -3023,7 +3194,7 @@ static void scrub_pump(void) {
     if(disk.dead && !scrub.error) scrub.error=-E_IO;
     if(scrub.error) { if(!scrub.flight) scrub_end(scrub.error); return; }
     while(scrub.done==scrub_goal() && !scrub.flight) {
-        if(scrub.phase==SC_MANIFEST && !valid_manifest(scrub.seal)) {
+        if(scrub.phase==SC_MANIFEST && !valid_manifest(vault.manifest,scrub.seal)) {
             scrub.bad_block=bank_start(scrub.bank)+1; scrub_end(-E_IO); return;
         }
         if(scrub.phase==SC_PAYLOAD) { scrub_end(0); return; }

@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import re
 import selectors
+import shutil
+import struct
 import subprocess
 import tempfile
 import time
@@ -77,7 +79,7 @@ class Guest:
 
     def __exit__(self, exc, value, tb):
         try:
-            if exc is None:
+            if exc is None and self.proc.poll() is None:
                 self.proc.stdin.write(b"halt\n")
                 if self.proc.wait(timeout=12) != 0:
                     raise RuntimeError("firmware shutdown failed")
@@ -101,16 +103,82 @@ def check_smp():
         expect_line(guest.command("/storage-check"), "storage and notification contracts passed")
 
 
+def tool(*args, status=0):
+    result = subprocess.run([BUILD / "vaultctl", *map(str, args)], capture_output=True, text=True)
+    if result.returncode != status:
+        raise AssertionError(f"vaultctl {args}: {result.returncode}\n{result.stdout}{result.stderr}")
+    return result.stdout + result.stderr
+
+
 def check_disk(root):
     disk = root / "volume.cairn"
     subprocess.run([BUILD / "mkvol", disk, "8"], check=True)
-    with Guest("write", 1, disk) as guest:
+    with Guest("write", 1, disk, BUILD / "checks.tar") as guest:
         expect_line(guest.command("volume"), "/vault: read/write")
-        guest.command("echo persistent > /vault/file && sync && scrub")
+        guest.command("echo before > /vault/file && echo old > /vault/gone")
+        guest.command("echo alpha | writeat /tmp/draft 8192")
+        guest.command("resize /tmp/draft 16384 && clone /tmp/draft /vault/sparse")
+        guest.command("/storage-check commit && scrub")
+        guest.command("echo after > /vault/file && rm /vault/gone")
+        guest.command("cp /vault/sparse /vault/copy && echo bravo | writeat /vault/copy 8192")
+        guest.command("/storage-check commit && scrub")
+        guest.command("echo uncommitted > /vault/file")
+        # Cut power without running the shell's normal sync-before-halt.
+        guest.proc.kill()
+        guest.proc.wait(timeout=5)
+
+    sparse = bytes(8192) + b"alpha\n" + bytes(8192 - 6)
+    modified = sparse.replace(b"alpha", b"bravo")
     with Guest("remount", 1, disk, readonly=True) as guest:
         expect_line(guest.command("volume"), "/vault: read-only")
-        expect_line(guest.command("cat /vault/file"), "persistent")
+        expect_line(guest.command("cat /vault/file"), "after")
+        for name, content in [("sparse", sparse), ("copy", modified)]:
+            path = "/vault/" + name
+            expect_line(guest.command("sha256 " + path), f"{hashlib.sha256(content).hexdigest()}  {path}")
         guest.command("echo changed > /vault/file", status=1)
+
+    original = hashlib.sha256(disk.read_bytes()).digest()
+    expect_line(tool("ls", disk), "16384\t1\t/vault/sparse")
+    delta = set(tool("diff", disk, 2, 3).splitlines())
+    if delta != {"M\t/vault/file", "D\t/vault/gone", "A\t/vault/copy"}:
+        raise AssertionError(delta)
+    exported = root / "export"
+    tool("extract", disk, "/vault/sparse", exported)
+    tool("extract", disk, "/vault/file", exported, 2, status=1)
+    if exported.read_bytes() != sparse or original != hashlib.sha256(disk.read_bytes()).digest():
+        raise AssertionError("offline recovery changed the image, clobbered output, or lost a hole")
+
+    # Damage one payload in the newest sealed bank, not the older bank.
+    damaged = root / "damaged.cairn"
+    shutil.copyfile(disk, damaged)
+    with damaged.open("r+b") as f:
+        label = f.read(4096)
+        bank_blocks, = struct.unpack_from("<Q", label, 24)
+        seals = []
+        for start in (1, 1 + bank_blocks):
+            f.seek(start * 4096)
+            gen, files, pages = struct.unpack_from("<QII", f.read(4096), 16)
+            seals.append((gen, start, files, pages))
+        gen, start, files, pages = max(seals)
+        if gen != 3 or not pages:
+            raise AssertionError(seals)
+        payload = start + 1 + (176 * files + 8 * pages + 4095) // 4096
+        f.seek(payload * 4096)
+        first = f.read(1)[0]
+        f.seek(payload * 4096)
+        f.write(bytes([first ^ 1]))
+    if f"payload checksum mismatch at block {payload}" not in tool("verify", damaged, status=1):
+        raise AssertionError("offline verification did not identify the bad block")
+    recovered = root / "recovered"
+    tool("extract", damaged, "/vault/file", recovered, 2)
+    if recovered.read_bytes() != b"before\n":
+        raise AssertionError("wrong offline recovery generation")
+    with Guest("fallback", 4, damaged) as guest:
+        volume = guest.command("volume")
+        if "generation 2  used fallback 1" not in volume:
+            raise AssertionError(volume)
+        expect_line(guest.command("cat /vault/file"), "before")
+        guest.command("stat /vault/copy", status=1)
 
 
 if __name__ == "__main__":

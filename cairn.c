@@ -514,22 +514,58 @@ static u64 get64(const u8 *p) { return (u64)get32(p)|((u64)get32(p+4)<<32); }
 static void put32(u8 *p,u32 v) { for(unsigned i=0;i<4;++i) p[i]=(u8)(v>>(8*i)); }
 static void put64(u8 *p,u64 v) { put32(p,(u32)v); put32(p+4,(u32)(v>>32)); }
 #endif
-static u32 crc_table[4][256];
+#if defined(CAIRN_HOST) && !defined(CAIRN_PORTABLE_CRC) && (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+#define CAIRN_X86_CRC
+#include <nmmintrin.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
+static int crc_hw;
+__attribute__((target("sse4.2"))) static u32 crc32c_x86(const u8 *p,usize n) {
+    u64 v=0xffffffffU;
+    while(n>=8) { u64 word; memcpy(&word,p,8); v=_mm_crc32_u64(v,word); p+=8; n-=8; }
+    while(n--) v=_mm_crc32_u8((u32)v,*p++);
+    return ~(u32)v;
+}
+#endif
+static u32 crc_table[8][256];
 static void crc_init(void) {
+#ifdef CAIRN_X86_CRC
+#ifdef _MSC_VER
+    int cpu[4]; __cpuid(cpu,1); crc_hw=!!(cpu[2]&(1U<<20));
+#else
+    unsigned a,b,c,d; crc_hw=__get_cpuid(1,&a,&b,&c,&d) && (c&bit_SSE4_2);
+#endif
+    if(crc_hw) return;
+#endif
     for(u32 i=0;i<256;++i) {
         u32 x=i;
         for(u32 j=0;j<8;++j) x=(x>>1)^(0x82f63b78U & (0U-(x&1)));
         crc_table[0][i]=x;
     }
-    for(u32 k=1;k<4;++k) for(u32 i=0;i<256;++i) {
+    for(u32 k=1;k<COUNT(crc_table);++k) for(u32 i=0;i<256;++i) {
         u32 x=crc_table[k-1][i]; crc_table[k][i]=crc_table[0][x&255]^(x>>8);
     }
 }
 static u32 crc32c(const void *buf,usize n) {
     const u8 *p=buf; u32 v=~0U;
-    while(n>=4) {
-        v^=get32(p); p+=4; n-=4;
-        v=crc_table[3][v&255]^crc_table[2][(v>>8)&255]^crc_table[1][(v>>16)&255]^crc_table[0][v>>24];
+#ifdef CAIRN_X86_CRC
+    if(crc_hw) return crc32c_x86(p,n);
+#endif
+#ifndef CAIRN_HOST
+    while(n && ((usize)p&7)) { v=crc_table[0][(v^*p++)&255]^(v>>8); --n; }
+#endif
+    while(n>=8) {
+#ifdef CAIRN_HOST
+        u32 a=get32(p)^v,b=get32(p+4);
+#else
+        u64 word=*(const MemWord *)p; u32 a=(u32)word^v,b=(u32)(word>>32);
+#endif
+        v=crc_table[7][a&255]^crc_table[6][(a>>8)&255]^crc_table[5][(a>>16)&255]^crc_table[4][a>>24]^
+          crc_table[3][b&255]^crc_table[2][(b>>8)&255]^crc_table[1][(b>>16)&255]^crc_table[0][b>>24];
+        p+=8; n-=8;
     }
     while(n--) v=crc_table[0][(v^*p++)&255]^(v>>8);
     return ~v;
@@ -630,9 +666,11 @@ typedef struct {
     u8 index[INDEX_ROOM];
 } HostBank;
 static HostBank banks[2];
+static int host_at(FILE *in,u64 block) {
+    return block<=(u64)INT64_MAX/PAGE && !host_seek(in,(i64)(block*PAGE),SEEK_SET);
+}
 static int host_read(FILE *in,u64 block,u8 *buf) {
-    return block<=(u64)INT64_MAX/PAGE && !host_seek(in,(i64)(block*PAGE),SEEK_SET) &&
-           fread(buf,1,PAGE,in)==PAGE;
+    return host_at(in,block) && fread(buf,1,PAGE,in)==PAGE;
 }
 static void bank_open(FILE *in,HostBank *b,u64 start,u64 capacity) {
     u8 page[PAGE]; b->bad=b->start=start;
@@ -655,17 +693,33 @@ static const u8 *find_rec(const HostBank *b,const char *path) {
         if(same((const char *)file_rec(b,i),path)) return file_rec(b,i);
     return NIL;
 }
-static int read_payload(FILE *in,HostBank *b,u32 i,u8 *page) {
-    if(!host_read(in,b->data+i,page)) b->problem="payload read failed";
-    else if(crc32c(page,PAGE)!=get32(page_rec(b,i)+4)) b->problem="payload checksum mismatch";
-    else return 1;
-    b->bad=b->data+i; return 0;
+/* Wire payloads are contiguous even for sparse files. Seek once and
+ * stream; retain per-page validation and precise failure locations. */
+static int scan_payload(FILE *in,HostBank *b,u32 first,u32 n,FILE *out,u64 len) {
+    static u8 window[16*PAGE]; u64 written=0; u32 i=first,end=first+n;
+    if(n && !host_at(in,b->data+i)) goto unreadable;
+    while(i<end) {
+        usize want=(usize)smaller(end-i,sizeof(window)/PAGE),got=fread(window,PAGE,want,in);
+        for(usize j=0;j<got;++j,++i) {
+            const u8 *rec=page_rec(b,i),*page=window+j*PAGE;
+            if(crc32c(page,PAGE)!=get32(rec+4)) {
+                b->problem="payload checksum mismatch"; b->bad=b->data+i; return 0;
+            }
+            if(out) {
+                u64 off=(u64)get32(rec)*PAGE,k=smaller(PAGE,len-off);
+                if((written!=off && host_seek(out,(i64)off,SEEK_SET)) || fwrite(page,1,(usize)k,out)!=k) return 0;
+                written=off+k;
+            }
+        }
+        if(got<want) goto unreadable;
+    }
+    if(out && written<len) return !host_seek(out,(i64)(len-1),SEEK_SET) && fputc(0,out)!=EOF;
+    return 1;
+unreadable:
+    b->problem="payload read failed"; b->bad=b->data+i; return 0;
 }
 static int verify_bank(FILE *in,HostBank *b) {
-    if(b->problem) return 0;
-    u8 page[PAGE];
-    for(u32 i=0;i<b->seal.np;++i) if(!read_payload(in,b,i,page)) return 0;
-    return 1;
+    return !b->problem && scan_payload(in,b,0,b->seal.np,NIL,0);
 }
 static void bank_report(FILE *out,const HostBank *b) {
     fprintf(out,"bank %u  generation %" PRIu64 "  ",(unsigned)(b-banks),b->seal.gen);
@@ -693,15 +747,8 @@ static int extract_file(FILE *in,HostBank *b,const char *name,const char *dest) 
     const u8 *f=find_rec(b,name);
     if(!f) { fprintf(stderr,"no such file in generation: %s\n",name); return 1; }
     FILE *out=fopen(dest,"wbx"); if(!out) { perror("cannot exclusively create output"); return 1; }
-    u64 len=get64(f+PATH_CAP),written=0;
-    u32 first=get32(f+PATH_CAP+8),n=get32(f+PATH_CAP+12); int ok=1; u8 page[PAGE];
-    for(u32 j=0;j<n && ok;++j) {
-        u32 i=first+j; u64 off=(u64)get32(page_rec(b,i))*PAGE,k=smaller(PAGE,len-off);
-        if(!read_payload(in,b,i,page)) { bank_report(stderr,b); ok=0; break; }
-        ok=!host_seek(out,(i64)off,SEEK_SET) && fwrite(page,1,(usize)k,out)==k;
-        written=off+k;
-    }
-    if(ok && written<len) ok=!host_seek(out,(i64)(len-1),SEEK_SET) && fputc(0,out)!=EOF;
+    int ok=scan_payload(in,b,get32(f+PATH_CAP+8),get32(f+PATH_CAP+12),out,get64(f+PATH_CAP));
+    if(b->problem) bank_report(stderr,b);
     if(fclose(out)) ok=0;
     if(!ok) { fputs("incomplete export\n",stderr); (void)remove(dest); }
     return !ok;
@@ -2666,15 +2713,16 @@ static void signal_task(Task *p,int status) {
  * polls synchronously, before any secondary hart is released. */
 #define VQ_SIZE 32
 #define VQ_JOBS 8
+#define VQ_BURST 4
 enum { B_READ=0,B_WRITE=1,B_FLUSH=4 };
-enum { Q_FREE,Q_FLY,Q_DONE };
+enum { Q_FREE,Q_FLY,Q_DONE,Q_TAIL };
 enum { IO_BOOT,IO_COMMIT,IO_SCRUB };
 typedef struct { u64 addr; u32 len; u16 flags,next; } VDesc;
 typedef struct { u32 type,reserved; u64 sector; } BHeader;
 typedef struct {
     BHeader head;
     volatile u8 status;
-    u8 state,owner;
+    u8 state,owner,count,probe;
     u32 index;
     i32 result;
     u64 issued;
@@ -2684,10 +2732,10 @@ static struct {
     struct { u16 flags,idx,ring[VQ_SIZE],event; } avail __attribute__((aligned(4)));
     struct { u16 flags,idx; struct { u32 id,len; } r[VQ_SIZE]; u16 event; } used __attribute__((aligned(4)));
     BReq req[VQ_JOBS];
-    u8 buf[VQ_JOBS][PAGE] __attribute__((aligned(4096)));
+    u8 buf[VQ_JOBS*PAGE] __attribute__((aligned(4096)));
     volatile u32 *mmio;
     u64 blocks,reads,writes,flushes;
-    u32 size,slots,irq,ro,flush,dead,irq_on;
+    u32 size,slots,burst,irq,ro,flush,dead,irq_on;
     u16 consumed;
 } disk;
 _Static_assert(sizeof(VDesc)==16 && sizeof(BHeader)==16,"virtio wire layout");
@@ -2730,33 +2778,48 @@ static void block_boot(void) {
         }
         if(!stable || sectors<24) { vr_write(0x70,128); continue; }
         disk.size=n; disk.slots=(u32)smaller(n/3,VQ_JOBS); disk.blocks=sectors/8;
+        /* With an advertised segment limit retain the original one-page
+         * descriptor. Only unlimited devices get larger data segments. */
+        disk.burst=(lo&BIT(1))?1:VQ_BURST;
         vr_write(0x38,n); vr_addr(0x80,disk.d); vr_addr(0x90,&disk.avail); vr_addr(0xa0,&disk.used);
         vr_write(0x44,1); vr_write(0x70,15); return;
     }
     disk.mmio=NIL; disk.slots=0;
 }
-static int block_submit(u8 owner,u32 index,u32 type,u64 block,const void *data) {
+static u8 *block_buf(u32 slot) { return disk.buf+slot*PAGE; }
+static void block_offer(u32 i) {
+    BReq *r=&disk.req[i]; r->issued=ticks(); r->status=0xff; r->state=Q_FLY;
+    u16 a=disk.avail.idx; disk.avail.ring[a&(disk.size-1)]=(u16)(i*3);
+    io_fence(); disk.avail.idx=(u16)(a+1);
+}
+static int block_submit(u8 owner,u32 index,u32 type,u64 block,u32 want,const void *data,const u64 *pages) {
     if(!disk.mmio || disk.dead) return -E_IO;
-    if(type!=B_FLUSH && block>=disk.blocks) return -E_IO;
+    if(!want || (type!=B_FLUSH && (block>=disk.blocks || want>disk.blocks-block))) return -E_IO;
     if(type!=B_READ && (disk.ro || !disk.flush)) return -E_ROFS;
     u32 i=0; while(i<disk.slots && disk.req[i].state!=Q_FREE) ++i;
     if(i==disk.slots) return -E_AGAIN;
+    u32 n=1;
+    while(n<want && n<disk.burst && i+n<disk.slots && disk.req[i+n].state==Q_FREE) ++n;
+    for(u32 j=1;j<n;++j) disk.req[i+j].state=Q_TAIL;
     BReq *r=&disk.req[i]; u16 h=(u16)(i*3),s=h+2;
-    r->head=(BHeader){type,0,type==B_FLUSH?0:block*8}; r->status=0xff;
-    r->owner=owner; r->index=index;
-    if(type==B_WRITE) memcpy(disk.buf[i],data,PAGE);
+    r->head=(BHeader){type,0,type==B_FLUSH?0:block*8};
+    r->owner=owner; r->index=index; r->count=(u8)n; r->probe=0;
+    if(pages) for(u32 j=0;j<n;++j) memcpy(block_buf(i+j),(const void *)pages[j],PAGE);
+    else if(type==B_WRITE) memcpy(block_buf(i),data,n*PAGE);
     disk.d[h]=(VDesc){(u64)&r->head,16,1,(u16)(type==B_FLUSH?s:h+1)};
-    disk.d[h+1]=(VDesc){(u64)disk.buf[i],PAGE,(u16)(1|(type==B_READ?2:0)),s};
-    disk.d[s]=(VDesc){(u64)&r->status,1,2,0}; r->issued=ticks(); r->state=Q_FLY;
-    u16 a=disk.avail.idx; disk.avail.ring[a&(disk.size-1)]=h;
-    io_fence(); disk.avail.idx=(u16)(a+1);
-    if(type==B_READ) ++disk.reads; else if(type==B_WRITE) ++disk.writes; else ++disk.flushes;
+    disk.d[h+1]=(VDesc){(u64)block_buf(i),n*PAGE,(u16)(1|(type==B_READ?2:0)),s};
+    disk.d[s]=(VDesc){(u64)&r->status,1,2,0}; block_offer(i);
+    if(type==B_READ) disk.reads+=n; else if(type==B_WRITE) disk.writes+=n; else ++disk.flushes;
     return (int)i;
 }
 /* All descriptors in a batch are visible before its single MMIO doorbell. */
 static void block_kick(void) { vr_write(0x50,0); }
 static void block_release(BReq *r,u8 owner) {
     if(r->state!=Q_DONE || r->owner!=owner) panic("block completion owner");
+    for(u32 j=1;j<r->count;++j) {
+        if(r[j].state!=Q_TAIL) panic("block window ownership");
+        r[j].state=Q_FREE;
+    }
     r->state=Q_FREE;
 }
 static void block_reap(void) {
@@ -2772,7 +2835,17 @@ static void block_reap(void) {
         u32 id=*(volatile u32 *)&disk.used.r[j].id,len=*(volatile u32 *)&disk.used.r[j].len;
         if(id%3 || id/3>=disk.slots || disk.req[id/3].state!=Q_FLY) { block_dead(); return; }
         BReq *r=&disk.req[id/3]; io_fence();
-        r->result=!r->status && len==(r->head.type==B_READ?PAGE+1:1)?0:-E_IO;
+        r->result=!r->status && len==(r->head.type==B_READ?disk.d[id+1].len+1:1)?0:-E_IO;
+        /* A media error on an aggregate read does not identify its page.
+         * Replay that window singly, retaining every bounce slot until done.
+         * Never retry writes or flushes, or accept a short successful read. */
+        if(r->head.type==B_READ && r->count>1 &&
+           ((!r->probe && r->status==1) || (r->probe && !r->result && r->probe<r->count))) {
+            if(r->probe) r->head.sector+=PAGE/512;
+            disk.d[id+1].addr=(u64)block_buf(id/3+r->probe);
+            disk.d[id+1].len=PAGE; ++r->probe; ++disk.reads;
+            block_offer(id/3); block_kick(); continue;
+        }
         r->state=Q_DONE;
     }
     u64 now=ticks();
@@ -2783,19 +2856,19 @@ static void block_reap(void) {
 /* Fill a window with one doorbell. Drain every accepted request even
  * after an error; a fallback bank must inherit a completely idle queue. */
 static int boot_read_batch(u64 block,u8 **dst,u32 n) {
-    u32 slot[VQ_JOBS],sent=0; int err=0;
+    u32 slot[VQ_JOBS],jobs=0,sent=0; int err=0;
     if(!n || n>disk.slots) return -E_INVAL;
-    for(;sent<n;++sent) {
-        int i=block_submit(IO_BOOT,sent,B_READ,block+sent,NIL);
+    while(sent<n) {
+        int i=block_submit(IO_BOOT,sent,B_READ,block+sent,n-sent,NIL,NIL);
         if(i<0) { err=i; break; }
-        slot[sent]=(u32)i;
+        slot[jobs++]=(u32)i; sent+=disk.req[i].count;
     }
     if(sent) block_kick();
-    for(u32 j=0;j<sent;++j) {
+    for(u32 j=0;j<jobs;++j) {
         u32 i=slot[j]; BReq *r=&disk.req[i];
         while(r->state==Q_FLY) block_reap();
         if(r->result<0) err=r->result;
-        else memcpy(dst[j],disk.buf[i],PAGE);
+        else for(u32 t=0;t<r->count;++t) memcpy(dst[r->index+t],block_buf(i+t),PAGE);
         block_release(r,IO_BOOT);
     }
     return err;
@@ -3216,15 +3289,20 @@ static u32 tx_goal(void) {
     return vault.phase==TX_DATA?vault.publishing.np:vault.phase==TX_INDEX?vault.indices:1;
 }
 static int tx_submit(u32 idx) {
-    u64 block=bank_start(vault.target); u32 type=B_WRITE; const void *data=vault.sector;
+    u64 block=bank_start(vault.target); u32 type=B_WRITE,remain=tx_goal()-idx;
+    const void *data=vault.sector;
     switch(vault.phase) {
     case TX_ERASE:
         memset(vault.sector,0,PAGE); break;
     case TX_BARRIER0: case TX_BARRIER1: case TX_BARRIER2: type=B_FLUSH; break;
     case TX_DATA: {
-        data=(const void *)vault.pins[idx]; block+=1+vault.indices+idx;
+        block+=1+vault.indices+idx;
+        int slot=block_submit(IO_COMMIT,idx,B_WRITE,block,remain,NIL,vault.pins+idx);
+        if(slot<0) return slot;
         u8 *entry=vault.manifest+vault.publishing.nf*NAME_REC+idx*PAGE_REC;
-        put32(entry+4,crc32c(data,PAGE)); break;
+        for(u32 j=0;j<disk.req[slot].count;++j)
+            put32(entry+j*PAGE_REC+4,crc32c((const void *)vault.pins[idx+j],PAGE));
+        return slot;
     }
     case TX_INDEX: block+=1+idx; data=vault.manifest+idx*PAGE; break;
     case TX_SEAL:
@@ -3233,14 +3311,14 @@ static int tx_submit(u32 idx) {
         break;
     default: panic("invalid storage continuation");
     }
-    return block_submit(IO_COMMIT,idx,type,block,data);
+    return block_submit(IO_COMMIT,idx,type,block,remain,data,NIL);
 }
 static void vault_pump(void) {
     if(!vault.phase) return;
     block_reap();
     for(u32 i=0;i<disk.slots;++i) if(disk.req[i].state==Q_DONE) {
         if(disk.req[i].result<0) vault.error=disk.req[i].result;
-        block_release(&disk.req[i],IO_COMMIT); --vault.outstanding; ++vault.done;
+        vault.done+=disk.req[i].count; block_release(&disk.req[i],IO_COMMIT); --vault.outstanding;
     }
     if(disk.dead) vault.error=-E_IO;
     if(vault.error) { if(!vault.outstanding) tx_finish(vault.error); return; }
@@ -3253,7 +3331,7 @@ static void vault_pump(void) {
         int e=tx_submit(vault.sent);
         if(e==-E_AGAIN) break;
         if(e<0) { vault.error=e; if(!vault.outstanding) tx_finish(e); break; }
-        ++vault.sent; ++vault.outstanding; ++submitted;
+        vault.sent+=disk.req[e].count; ++vault.outstanding; ++submitted;
     }
     if(submitted) block_kick();
 }
@@ -3310,11 +3388,17 @@ static int scrub_check(u32 index,const u8 *page) {
 static void scrub_pump(void) {
     block_reap();
     for(u32 i=0;i<disk.slots;++i) if(disk.req[i].state==Q_DONE) {
-        u32 idx=disk.req[i].index; int e=disk.req[i].result;
-        if(disk.req[i].owner!=IO_SCRUB || idx>=scrub_goal()) panic("scrub completion index");
-        if(!e && !scrub.error) e=scrub_check(idx,disk.buf[i]);
-        if(e && !scrub.error) { scrub.error=e; scrub.bad_block=scrub_block(idx); }
-        block_release(&disk.req[i],IO_SCRUB); --scrub.flight; ++scrub.done; if(!scrub.error) ++scrub.checked;
+        BReq *r=&disk.req[i]; u32 idx=r->index;
+        if(r->owner!=IO_SCRUB || idx>=scrub_goal() || r->count>scrub_goal()-idx) panic("scrub completion index");
+        if(r->result && !scrub.error) {
+            scrub.error=r->result; scrub.bad_block=scrub_block(idx+(r->probe?r->probe-1:0));
+        }
+        for(u32 j=0;j<r->count && !scrub.error;++j) {
+            int e=scrub_check(idx+j,block_buf(i+j));
+            if(e) { scrub.error=e; scrub.bad_block=scrub_block(idx+j); }
+            else ++scrub.checked;
+        }
+        scrub.done+=r->count; block_release(r,IO_SCRUB); --scrub.flight;
     }
     if(disk.dead && !scrub.error) scrub.error=-E_IO;
     if(scrub.error) { if(!scrub.flight) scrub_end(scrub.error); return; }
@@ -3327,12 +3411,13 @@ static void scrub_pump(void) {
     }
     u32 submitted=0;
     while(scrub.sent<scrub_goal() && scrub.flight<disk.slots) {
-        u64 block=scrub_block(scrub.sent); int slot=block_submit(IO_SCRUB,scrub.sent,B_READ,block,NIL);
+        u64 block=scrub_block(scrub.sent);
+        int slot=block_submit(IO_SCRUB,scrub.sent,B_READ,block,scrub_goal()-scrub.sent,NIL,NIL);
         if(slot==-E_AGAIN) break;
         if(slot<0) {
             scrub.error=slot; scrub.bad_block=block; if(!scrub.flight) scrub_end(slot); break;
         }
-        ++scrub.sent; ++scrub.flight; ++submitted;
+        scrub.sent+=disk.req[slot].count; ++scrub.flight; ++submitted;
     }
     if(submitted) block_kick();
 }

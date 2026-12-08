@@ -1927,10 +1927,13 @@ static struct {
     u64 leaf[MAX_PAGES/64], mid[64], top, pages, free, reserved;
 } phys;
 static unsigned firstbit(u64 v) {
-    unsigned n=0;
-    if(!(v&0xffffffffUL)) { n+=32; v>>=32; } if(!(v&0xffff)) { n+=16; v>>=16; }
-    if(!(v&0xff)) { n+=8; v>>=8; } if(!(v&0xf)) { n+=4; v>>=4; }
-    if(!(v&3)) { n+=2; v>>=2; } return n+!(v&1);
+    /* All callers supply a nonempty mask. RV64IMAC has MUL but not CTZ;
+     * this de Bruijn index avoids six narrowing branches or a libcall. */
+    static const u8 pos[64]={
+        0,1,48,2,57,49,28,3,61,58,50,42,38,29,17,4,62,55,59,36,53,51,43,22,45,39,33,30,24,18,12,5,
+        63,47,56,27,60,41,37,16,54,35,52,21,44,32,23,11,46,26,40,15,34,20,31,10,25,14,19,9,13,8,7,6
+    };
+    return pos[((v&-v)*0x03f79d71b4cb0a89UL)>>58];
 }
 static void mark_free(u32 i) {
     u32 word=i>>6, group=word>>6;
@@ -2089,7 +2092,8 @@ static int map_private_zero(u64 root,u64 base,u64 limit,u64 flags,u64 perm) {
     u64 leaf=pte((u64)demand_zero,V_V|V_U|V_A|V_R|((flags&V_W)?V_COW:0));
     /* Stay inside this VMA and leaf table; never replace an existing
      * private page. No speculative data frames are needed. */
-    u32 n=(u32)smaller(16,smaller((UP(limit)-base)/PAGE,512-(base/PAGE%512)));
+    u64 end=larger(base+PAGE,DOWN(limit));
+    u32 n=(u32)smaller(16,smaller((end-base)/PAGE,512-(base/PAGE%512)));
     for(u32 i=0;i<n;++i) if(!s[i]) s[i]=leaf;
     return 0;
 }
@@ -4678,14 +4682,16 @@ static void maintenance(Cpu *c,u64 now) {
 }
 static Task *choose(Cpu *c,u64 now,u64 *slice,u64 *deadline,u64 *runnable) {
     pool_refresh(c,now);
-    Task *best=NIL,*earliest=NIL; u64 minimum=TIME_FOREVER,weight=0,mask=BIT(c->id);
-    /* READY <-> RUNNING stays in this mask. Include running tasks for
-     * virtual-time and affinity accounting; preserve slot-order ties. */
-    for(u64 m=sched_members;m;m&=m-1) {
-        u32 i=firstbit(m); Task *p=&tasks[i];
-        if(p->state==T_READY) *runnable|=BIT(i);
+    Task *best=NIL,*earliest=NIL; u64 minimum=TIME_FOREVER,best_vr=0,weight=0,mask=BIT(c->id);
+    /* Skip empty runs, but stride directly across populated slots. Dense
+     * workloads do not pay a bit scan or index multiply per candidate. */
+    u64 members=sched_members; *runnable=members;
+    for(Task *p=tasks;members;members>>=1,++p) {
+        if(!(members&1)) { u32 skip=firstbit(members); p+=skip; members>>=skip; }
+        int running=p->state==T_RUNNING;
+        if(running) *runnable&=~task_bit(p);
         if(p->rt.period) {
-            if(p->state==T_READY && p->rt.hart==c->id) {
+            if(!running && p->rt.hart==c->id) {
                 rt_refresh(&p->rt,now);
                 if(p->rt.left && c->pool_left) {
                     if(!earliest || p->rt.end<earliest->rt.end) earliest=p;
@@ -4694,15 +4700,15 @@ static Task *choose(Cpu *c,u64 now,u64 *slice,u64 *deadline,u64 *runnable) {
             continue;
         }
         u64 v=p->vr;
-        if(p->state==T_RUNNING) {
+        if(running) {
             Cpu *h=&cpus[p->last_hart]; v+=weighted_ticks(now-h->started,h->run_weight);
         }
         minimum=smaller(minimum,v);
         if(!(p->affinity&mask)) continue;
         weight+=p->weight;
-        if(p->state!=T_READY) continue;
-        if(!best || p->vr<best->vr ||
-           (p->vr==best->vr && locality(p,c)>locality(best,c))) best=p;
+        if(!running && (!best || v<best_vr || (v==best_vr && locality(p,c)>locality(best,c)))) {
+            best=p; best_vr=v;
+        }
     }
     if(minimum!=TIME_FOREVER) vr_floor=larger(vr_floor,minimum);
     if(earliest) {

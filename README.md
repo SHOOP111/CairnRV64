@@ -54,6 +54,8 @@ build/vaultctl extract work.cairn /vault/live before.bin 2
 
 [Storage and ABI guide](docs/storage.md): sparse ranges, atomic multi-file moves, file-change notifications, durability, and offline recovery.
 
+[Performance report](docs/performance.md): same-runner comparisons with v2.1.0, including sparse and crowded dispatch, private memory consumption, pipe throughput, and disk requests checked by QEMU itself.
+
 ## Machine and software
 
 | Area | Contract |

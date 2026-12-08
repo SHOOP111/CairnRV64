@@ -2630,6 +2630,8 @@ static u32 alarm_n;
 _Static_assert(TASK_COUNT<=64,"task masks must cover every slot");
 static u64 waiters[W_SCRUB+1],poll_pending,killed_tasks;
 static u64 task_bit(Task *p) { return BIT((usize)(p-tasks)); }
+/* Membership changes only at the runnable boundary. Trap/dispatch may
+ * switch READY <-> RUNNING directly; reaping ZOMBIE -> UNUSED stays out. */
 static u64 sched_members;
 static void task_state(Task *p,u32 state) {
     if(state==T_READY || state==T_RUNNING) sched_members|=task_bit(p);

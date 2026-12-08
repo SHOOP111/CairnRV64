@@ -83,6 +83,15 @@ def main(root):
     for k in ("wr_bytes", "rd_bytes", "flush_operations"):
         if not old[k] or new[k] != old[k]:
             raise AssertionError(f"storage contract changed: {k}: {old[k]} -> {new[k]}")
+    # Gate structural savings on this fixed machine, not noisy host wall time.
+    for k in ("pipe_reads", "rd_operations", "wr_operations"):
+        if new[k] > old[k] / 2:
+            raise AssertionError(f"lost batching in {k}: {old[k]} -> {new[k]}")
+    if new["zero_frames"] > 16:
+        raise AssertionError(f"private zero reads allocated {new['zero_frames']} frames")
+    for k in ("dispatch_us", "crowded_us", "read_then_write_us"):
+        if new[k] > old[k] * 1.10:
+            raise AssertionError(f"icount workload regression in {k}: {old[k]} -> {new[k]}")
     (BUILD / "performance.json").write_text(json.dumps(results, indent=2, sort_keys=True) + "\n")
     lines = ["### Same-runner comparison", "", "| Workload | v2.1.0 | Candidate | Old / new |",
              "| --- | ---: | ---: | ---: |"]

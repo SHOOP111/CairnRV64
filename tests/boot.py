@@ -161,7 +161,7 @@ def check_disk(root):
     # Damage one payload in the newest sealed bank, not the older bank.
     damaged = root / "damaged.cairn"
     shutil.copyfile(disk, damaged)
-    with damaged.open("r+b") as f:
+    with damaged.open("rb") as f:
         label = f.read(4096)
         bank_blocks, = struct.unpack_from("<Q", label, 24)
         seals = []
@@ -180,10 +180,20 @@ def check_disk(root):
         if count < 8:
             raise AssertionError("fixture does not exercise a full read window")
         payload = start + 1 + (176 * files + 8 * pages + 4095) // 4096 + first_page + 5
-        f.seek(payload * 4096)
-        first = f.read(1)[0]
-        f.seek(payload * 4096)
-        f.write(bytes([first ^ 1]))
+    # Simulate a media bit flip *after* mount on a disposable, idle image.
+    # Scrub must reread the device, identify the exact page, and stop writes.
+    with Guest("live-scrub", 1, damaged) as guest:
+        with damaged.open("r+b") as f:
+            f.seek(payload * 4096)
+            first = f.read(1)[0]
+            f.seek(payload * 4096)
+            f.write(bytes([first ^ 1]))
+        guest.command("scrub", status=1)
+        status = guest.command("scrub status")
+        if f"errno 5  block {payload}" not in status:
+            raise AssertionError(status)
+        expect_line(guest.command("volume"), "/vault: failed")
+        guest.command("echo no > /vault/file", status=1)
     if f"payload checksum mismatch at block {payload}" not in tool("verify", damaged, status=1):
         raise AssertionError("offline verification did not identify the bad block")
     # A device EIO is not a CRC mismatch. Localize a failed multi-page

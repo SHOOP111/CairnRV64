@@ -56,7 +56,9 @@ Up to 32 open watch descriptions share a bounded 64-record journal. Overflow is 
 
 ## Recovery
 
-Each bank contains a seal, a manifest of names and sparse page indices, then the allocated data pages. A commit invalidates the other bank, flushes, writes its payload and manifest, flushes, then seals and flushes again. In-flight commits pin pages so concurrent mutations belong to a later generation. Boot reads the manifest and payload in bounded virtio batches; all accepted requests are drained before switching banks.
+Each bank contains a seal, a manifest of names and sparse page indices, then the allocated data pages. A commit invalidates the other bank, flushes, writes its payload and manifest, flushes, then seals and flushes again. In-flight commits pin pages so concurrent mutations belong to a later generation. Boot, commit, and scrub can combine up to four adjacent blocks in one virtio request using the existing 32 KiB DMA pool. Limited devices retain single-block segments. The public volume counters count blocks, not descriptor chains. Boot drains every accepted request before switching banks.
+
+Every page still has its own checksum. If a grouped read reports a media I/O error, the driver rereads the window a page at a time to distinguish a transient error from an unreadable page. Failed writes and flushes are not retried. Online scrub still identifies the bad block and disables writes on failure.
 
 The reader checks geometry, CRC32C, names, page ordering, and every referenced payload before accepting a generation. The kernel can fall back to an older complete bank. If it cannot determine whether a newer bank is usable because of a read or resource failure, it does not mount the fallback writable. CRC32C detects corruption, not deliberate forgery. Two alternating generations are not a substitute for separate backups.
 
@@ -72,4 +74,4 @@ vaultctl extract IMAGE /vault/NAME NEW-OUTPUT [GENERATION]
 
 `inspect` reports both banks independently. Without a generation, the other read commands select the highest valid seal; a bad manifest or payload in that bank is an error, not a silent rollback. Specify the older generation explicitly to recover from it. An ambiguous generation number is rejected. `ls` prints logical bytes, allocated pages, and the pathname. `diff` reports added, deleted and modified names by comparing sizes, page indices, and page checksums, not a cryptographic content identity.
 
-`extract` creates one new output exclusively. Sparse runs are exported by seeking rather than materializing zero buffers; physical allocation of the result depends on the host filesystem. The source image is always opened read-only. Never attach the same writable image to multiple running guests.
+`extract` creates one new output exclusively. Sparse runs are exported by seeking rather than materializing zero buffers; physical allocation of the result depends on the host filesystem. The source image is always opened read-only. Verification streams contiguous disk payloads in 64 KiB windows and checks each page separately. On supported x86-64 hosts it selects CRC32C instructions at runtime; other hosts use the portable implementation. Never attach the same writable image to multiple running guests.

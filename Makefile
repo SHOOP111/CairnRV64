@@ -31,6 +31,9 @@ build/mkvol: cairn.c | build
 build/vaultctl: cairn.c | build
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DCAIRN_VAULTCTL $< -o $@
 
+build/vaultctl-portable: cairn.c | build
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DCAIRN_VAULTCTL -DCAIRN_PORTABLE_CRC $< -o $@
+
 build/sdk/storage-check: tests/storage.c
 build/sdk/runtime-check: tests/runtime.c
 build/sdk/bench: tests/workload.c
@@ -44,7 +47,7 @@ build/checks.tar: build/sdk/storage-check build/sdk/runtime-check
 build/bench.tar: build/sdk/bench
 	tar --format=ustar -C build/sdk -cf $@ bench
 
-KIT := README.md docs/storage.md cairn.c Makefile build/cairn.elf build/init.elf \
+KIT := README.md docs/storage.md docs/performance.md cairn.c Makefile build/cairn.elf build/init.elf \
 	build/mkvol build/vaultctl build/user.ld build/kernel.ld tests/storage.c \
 	tests/runtime.c tests/workload.c tests/compare.py tests/boot.py tests/host_interop.py .github/workflows/verify.yml
 kit: build/cairn-rv64.tar.gz

@@ -69,7 +69,19 @@ static int atomic_pipe(void) {
     cairn_close(pair[1]); CHECK(cairn_read(pair[0],output,sizeof(output))==512 && !memcmp(output,bytes,512));
     CHECK(!cairn_read(pair[0],output,1)); cairn_close(pair[0]); return 0;
 }
+static int reservation_wakeup(void) {
+    CairnAbi abi; CHECK(cairn_abi(&abi)==sizeof(abi) && abi.online);
+    u32 hart=0; while(abi.online>>(hart+1)) ++hart;
+    i64 pid=cairn_call4(S_GETPID,0,0,0,0);
+    CHECK(!cairn_call4(S_PIN,pid,1UL<<hart,0,0) && !cairn_reserve(hart,2000,10000));
+    ContractInfo a,b; CHECK(cairn_call4(S_CONTRACTS,(u64)&a,1,0,0)==1 && a.pid==(u64)pid);
+    CHECK(!cairn_call4(S_YIELD,0,0,0,0));
+    CHECK(cairn_call4(S_CONTRACTS,(u64)&b,1,0,0)==1 && b.hart==hart && b.deadline_us>a.deadline_us);
+    static TaskInfo tasks[TASK_COUNT]; i64 n=cairn_call4(S_TASKS,(u64)tasks,TASK_COUNT,0,0); int found=0;
+    for(i64 i=0;i<n;++i) if(tasks[i].pid==pid) found=tasks[i].last_hart==hart;
+    CHECK(found && !cairn_reserve(hart,0,0)); return 0;
+}
 int cairn_main(int argc,char **argv) {
     (void)argc; (void)argv;
-    return guarded_copies() || zero_aliases() || atomic_pipe();
+    return guarded_copies() || zero_aliases() || atomic_pipe() || reservation_wakeup();
 }
